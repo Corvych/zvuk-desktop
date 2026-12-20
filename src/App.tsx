@@ -32,6 +32,7 @@ import { useMediaSession } from './features/player/useMediaSession';
 import { useTaskbarActions } from './features/player/useTaskbarActions';
 import { useDiscordPresence } from './features/player/useDiscordPresence';
 import { useAudioReactive } from './features/player/useAudioReactive';
+import { useWindowTitle } from './features/player/useWindowTitle';
 import { useClipboardPasteHandler } from './hooks/useClipboardPasteHandler';
 import { useFavouritesStore } from './features/favourites/favouritesStore';
 import { useDislikesStore } from './features/dislikes/dislikesStore';
@@ -50,10 +51,12 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
   useDiscordPresence();
   useClipboardPasteHandler();
   useAudioReactive();
+  useWindowTitle();
 
   const location = useLocation();
   const isHome = location.pathname === '/';
   const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const isFullscreenPlayerOpen = usePlayerStore((s) => s.isFullscreenPlayerOpen);
   const sidePanelTab = usePlayerStore((s) => s.sidePanelTab);
   const waveMood = usePlayerStore((s) => s.waveMood);
   const isWaveMode = usePlayerStore((s) => s.isWaveMode);
@@ -154,9 +157,10 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
         !isRevealed ? 'app-layout--hidden' : 'app-layout--revealing'
       } ${sidePanelTab ? 'app-layout--has-side-panel' : ''}`}
     >
-      {enableVisualEffects && (
+      {enableVisualEffects && !isFullscreenPlayerOpen && (
         <div
           ref={auroraRef}
+          data-audio-reactive=""
           className={`app-backdrop-aurora ${isHome ? 'app-backdrop-aurora--home' : ''} ${
             isPlaying ? 'app-backdrop-aurora--playing' : ''
           }`}
@@ -172,21 +176,23 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
       <TitleBar />
       <Sidebar />
       <main ref={mainAreaRef} className="main-area">
-        <Routes>
-          <Route path="/" element={<HomePage />} />
-          <Route path="/search" element={<SearchPage />} />
-          <Route path="/sound-energy" element={<Navigate to="/" replace />} />
-          <Route path="/library" element={<LibraryPage />} />
-          <Route path="/favourites" element={<FavouritesPage />} />
-          <Route path="/playlists" element={<PlaylistsPage />} />
-          <Route path="/playlist/:id" element={<PlaylistDetailPage />} />
-          <Route path="/album/:id" element={<AlbumDetailPage />} />
-          <Route path="/release/:id" element={<AlbumDetailPage />} />
-          <Route path="/artist/:id" element={<ArtistDetailPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
+        <div key={location.pathname} className="page-transition">
+          <Routes>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/search" element={<SearchPage />} />
+            <Route path="/sound-energy" element={<Navigate to="/" replace />} />
+            <Route path="/library" element={<LibraryPage />} />
+            <Route path="/favourites" element={<FavouritesPage />} />
+            <Route path="/playlists" element={<PlaylistsPage />} />
+            <Route path="/playlist/:id" element={<PlaylistDetailPage />} />
+            <Route path="/album/:id" element={<AlbumDetailPage />} />
+            <Route path="/release/:id" element={<AlbumDetailPage />} />
+            <Route path="/artist/:id" element={<ArtistDetailPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
 
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </div>
       </main>
       <ToastContainer />
       <UpdateModal />

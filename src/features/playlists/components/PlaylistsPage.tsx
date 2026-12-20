@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getUserPlaylists, getPlaylist, createPlaylist, type Playlist, type Track } from '../../../api';
 import { usePlayerStore } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { EditPlaylistModal } from './EditPlaylistModal';
 import { PlaylistCover } from './PlaylistCover';
 import { useAuthStore } from '../../auth/authStore';
@@ -13,7 +14,11 @@ export function PlaylistsPage() {
   const [loading, setLoading] = useState(true);
   const [editingPlaylist, setEditingPlaylist] = useState<Playlist | null>(null);
   const [editingTracks, setEditingTracks] = useState<Track[]>([]);
-  const { setQueue } = usePlayerStore();
+  const { setQueue } = usePlayerStore(
+    useShallow((s) => ({
+      setQueue: s.setQueue,
+    }))
+  );
   const currentUser = useAuthStore((s) => s.user);
   const checkIsOwner = usePlaylistModalStore((s) => s.checkIsOwner);
 

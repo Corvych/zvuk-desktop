@@ -2,13 +2,16 @@ import { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuthStore } from '../../auth/authStore';
 import { usePlayerStore, type AudioQuality } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { showToast } from '../../../components/Toast';
 import { useLyricsSettingsStore, type LyricsSource } from '../lyricsSettingsStore';
 import { useAppearanceSettingsStore } from '../appearanceSettingsStore';
+import { useNativeAudioSettingsStore } from '../nativeAudioSettingsStore';
 import { useDiscordSettingsStore } from '../discordSettingsStore';
 import { useUpdateStore } from '../../updater/updateStore';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { getCacheLimitMb, setCacheLimitMb } from '../../../api';
+import { ProfileStatistics } from './ProfileStatistics';
 
 type SettingsTab = 'profile' | 'playback' | 'appearance' | 'integrations' | 'about';
 
@@ -89,7 +92,16 @@ export function SettingsPage() {
     crossfadeDuration,
     setCrossfadeEnabled,
     setCrossfadeDuration,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      quality: s.quality,
+      setQuality: s.setQuality,
+      crossfadeEnabled: s.crossfadeEnabled,
+      crossfadeDuration: s.crossfadeDuration,
+      setCrossfadeEnabled: s.setCrossfadeEnabled,
+      setCrossfadeDuration: s.setCrossfadeDuration,
+    }))
+  );
   const {
     enableZvuk,
     enableBetterLyrics,
@@ -549,6 +561,9 @@ export function SettingsPage() {
               </div>
             )}
           </section>
+
+          {/* User Listening Statistics */}
+          {user && <ProfileStatistics />}
         </div>
       )}
 
@@ -587,6 +602,9 @@ export function SettingsPage() {
               ))}
             </div>
           </section>
+
+          {/* Experimental Native Audio Engine & DSEE HX Section */}
+          <NativeAudioSettingsSection />
 
           {/* Crossfade Section */}
           <section
@@ -1269,6 +1287,9 @@ export function SettingsPage() {
               </div>
             )}
           </section>
+
+          {/* User Listening Statistics */}
+          {user && <ProfileStatistics />}
         </div>
       )}
 
@@ -1648,5 +1669,158 @@ function ToggleRow({
         />
       </div>
     </div>
+  );
+}
+
+function NativeAudioSettingsSection() {
+  const {
+    useNativeAudio,
+    dseeEnabled,
+    upsampleFactor,
+    heqEnabled,
+    bypassLossless,
+    setUseNativeAudio,
+    setDseeEnabled,
+    setUpsampleFactor,
+    setHeqEnabled,
+    setBypassLossless,
+  } = useNativeAudioSettingsStore();
+
+  return (
+    <section
+      style={{
+        padding: '20px',
+        background: 'var(--bg-secondary)',
+        borderRadius: 'var(--radius-lg)',
+        border: '1px solid var(--border-subtle)',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+        <h4 style={{ margin: 0 }}>Нативный аудио-движок и DSEE HX</h4>
+        <span
+          style={{
+            fontSize: '10px',
+            fontWeight: 700,
+            textTransform: 'uppercase',
+            letterSpacing: '0.04em',
+            padding: '2px 7px',
+            borderRadius: '6px',
+            background: 'rgba(139, 92, 246, 0.16)',
+            color: '#a78bfa',
+          }}
+        >
+          Экспериментально
+        </span>
+      </div>
+      <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '12px' }}>
+        Декодирование и вывод звука через Rust (symphonia + WASAPI) с нативным DSP-ядром Sony DSEE HX. Применяется со следующего трека.
+      </p>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        <ToggleRow
+          label="Использовать нативный движок (Rust + WASAPI)"
+          description="Обходит браузерный плеер для прямой DSP-обработки и вывода повышенной частоты дискретизации"
+          checked={useNativeAudio}
+          onChange={(v) => {
+            setUseNativeAudio(v);
+            showToast(
+              v
+                ? 'Нативный движок включён (применится со следующего трека)'
+                : 'Возврат к стандартному браузерному плееру',
+              'info'
+            );
+          }}
+        />
+
+        {useNativeAudio && (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+              marginTop: '4px',
+              paddingLeft: '12px',
+              borderLeft: '2px solid rgba(167, 139, 250, 0.35)',
+            }}
+          >
+            <ToggleRow
+              label="Включить DSEE HX"
+              description="Восстановление высоких частот и деталей сжатого аудио в реальном времени"
+              checked={dseeEnabled}
+              onChange={(v) => {
+                setDseeEnabled(v);
+                showToast('Настройка DSEE HX применится со следующего трека', 'info');
+              }}
+            />
+
+            {dseeEnabled && (
+              <>
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    background: 'var(--bg-tertiary)',
+                    borderRadius: 'var(--radius-md)',
+                  }}
+                >
+                  <div style={{ fontSize: '13px', fontWeight: 500, marginBottom: '8px' }}>
+                    Множитель апсемплинга
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    {([1, 2, 4] as const).map((factor) => {
+                      const active = upsampleFactor === factor;
+                      const label =
+                        factor === 1
+                          ? '1× (без апсемплинга)'
+                          : factor === 2
+                            ? '2× (88.2 / 96 кГц)'
+                            : '4× (176.4 / 192 кГц)';
+                      return (
+                        <button
+                          key={factor}
+                          type="button"
+                          onClick={() => {
+                            setUpsampleFactor(factor);
+                            showToast(`Апсемплинг ${factor}× применится со следующего трека`, 'info');
+                          }}
+                          style={{
+                            flex: 1,
+                            padding: '8px 10px',
+                            borderRadius: 'var(--radius-sm)',
+                            border: active
+                              ? '1px solid var(--accent)'
+                              : '1px solid var(--border-subtle)',
+                            background: active ? 'rgba(139, 92, 246, 0.16)' : 'transparent',
+                            color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            fontSize: '12px',
+                            fontWeight: active ? 600 : 400,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <ToggleRow
+                  label="Пропускать для Lossless (FLAC)"
+                  description="Отключает DSEE HX для треков в FLAC, оставляя оригинальный сигнал без изменений"
+                  checked={bypassLossless}
+                  onChange={setBypassLossless}
+                />
+
+                <ToggleRow
+                  label="HEQ-фильтр"
+                  description="Гармонический эквалайзер и фазовая компенсация перед этапом расширения полосы"
+                  checked={heqEnabled}
+                  onChange={setHeqEnabled}
+                />
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
   );
 }

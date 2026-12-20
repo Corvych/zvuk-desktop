@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { usePlayerStore } from './playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { updateTaskbarPlayback, isTauri } from '../../api';
 import { listen } from '@tauri-apps/api/event';
 
@@ -12,20 +13,31 @@ export function useMediaSession() {
   const {
     currentTrack,
     isPlaying,
-    progress,
-    duration,
     togglePlay,
     nextTrack,
     previousTrack,
     seekTo,
     queueIndex,
-    queue,
+    queueLength,
     isWaveMode,
-    queueContext,
-  } = usePlayerStore();
+    hasNextContext,
+  } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      togglePlay: s.togglePlay,
+      nextTrack: s.nextTrack,
+      previousTrack: s.previousTrack,
+      seekTo: s.seekTo,
+      queueIndex: s.queueIndex,
+      queueLength: s.queue.length,
+      isWaveMode: s.isWaveMode,
+      hasNextContext: s.queueContext?.hasNext ?? false,
+    }))
+  );
 
   const canPrev = queueIndex > 0;
-  const canNext = isWaveMode || (queueContext?.hasNext ?? false) || queueIndex < queue.length - 1;
+  const canNext = isWaveMode || hasNextContext || queueIndex < queueLength - 1;
 
   // ── Windows Taskbar Thumbnail Toolbar sync ────────────────────────────────
   useEffect(() => {
@@ -102,26 +114,40 @@ export function useMediaSession() {
   // ── Position state (seek bar in SMTC) ────────────────────────────────────
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
-    if (!duration || duration <= 0) return;
 
-    try {
-      navigator.mediaSession.setPositionState({
-        duration,
-        playbackRate: 1,
-        position: Math.min(progress, duration),
-      });
-    } catch {
-      // setPositionState may throw if called before metadata is set
-    }
-  }, [progress, duration]);
+    let lastSentAt = 0;
+    const updatePosition = (pos: number, dur: number) => {
+      if (!dur || dur <= 0) return;
+      try {
+        navigator.mediaSession.setPositionState({
+          duration: dur,
+          playbackRate: 1,
+          position: Math.min(pos, dur),
+        });
+      } catch {
+        // setPositionState may throw if called before metadata is set
+      }
+    };
+
+    const initial = usePlayerStore.getState();
+    updatePosition(initial.progress, initial.duration);
+
+    return usePlayerStore.subscribe((state, prev) => {
+      if (state.progress === prev.progress && state.duration === prev.duration) return;
+      const now = performance.now();
+      if (now - lastSentAt < 500 && state.duration === prev.duration) return;
+      lastSentAt = now;
+      updatePosition(state.progress, state.duration);
+    });
+  }, []);
 
   // ── Action handlers ───────────────────────────────────────────────────────
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
 
     const handlers: [MediaSessionAction, MediaSessionActionHandler | null][] = [
-      ['play',          () => { if (!isPlaying) togglePlay(); }],
-      ['pause',         () => { if (isPlaying) togglePlay(); }],
+      ['play',          () => { if (!usePlayerStore.getState().isPlaying) togglePlay(); }],
+      ['pause',         () => { if (usePlayerStore.getState().isPlaying) togglePlay(); }],
       ['nexttrack',     () => nextTrack()],
       ['previoustrack', () => previousTrack()],
       ['seekto',        (details) => {
@@ -130,10 +156,12 @@ export function useMediaSession() {
         }
       }],
       ['seekforward',   (details) => {
+        const { progress, duration } = usePlayerStore.getState();
         const skip = details.seekOffset ?? 10;
         seekTo(Math.min(progress + skip, duration));
       }],
       ['seekbackward',  (details) => {
+        const { progress } = usePlayerStore.getState();
         const skip = details.seekOffset ?? 10;
         seekTo(Math.max(progress - skip, 0));
       }],
@@ -156,5 +184,5 @@ export function useMediaSession() {
         }
       }
     };
-  }, [isPlaying, progress, duration, togglePlay, nextTrack, previousTrack, seekTo]);
+  }, [togglePlay, nextTrack, previousTrack, seekTo]);
 }

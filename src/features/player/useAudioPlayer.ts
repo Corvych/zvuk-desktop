@@ -1,7 +1,10 @@
 import { useEffect, useRef, useCallback } from 'react';
 import Hls from 'hls.js';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { useNativeAudioSettingsStore } from '../settings/nativeAudioSettingsStore';
 import { usePlayerStore } from './playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { getStreamUrl, getTrack, type Track } from '../../api';
 import { useSberCastStore, savePreCastVolume, restorePreCastVolume } from '../sbercast/sbercastStore';
 import {
@@ -18,6 +21,8 @@ import {
   clearAudioSource,
   setMasterVolume,
   setDeckGain,
+  setNativeAudioLevels,
+  resetNativeAudioLevels,
   type DeckId,
 } from './audioService';
 
@@ -66,11 +71,15 @@ export function useAudioPlayer() {
   const activeDeckRef = useRef<DeckId>(0);
   const activeTrackIdRef = useRef<string | number | null>(null);
   const loadingTrackIdRef = useRef<string | number | null>(null);
+  const nativeFallbackTrackIdRef = useRef<string | number | null>(null);
   const initialRestorePendingRef = useRef<boolean>(true);
   const crossfadeTriggeredForRef = useRef<string | number | null>(null);
   const pendingCrossfadeRef = useRef<PendingCrossfade | null>(null);
   const fadeRafRef = useRef<number | null>(null);
   const lastCastTrackIdRef = useRef<string | null>(null);
+  const loadingTimerRef = useRef<number | null>(null);
+  const isLoadingStreamRef = useRef<boolean>(false);
+  const nativeAwaitingInvokeRef = useRef<boolean>(false);
 
   const isSberCastConnected = useSberCastStore((state) => state.isConnected);
   const prevSberCastConnectedRef = useRef(isSberCastConnected);
@@ -85,8 +94,70 @@ export function useAudioPlayer() {
     setDuration,
     nextTrack,
     setStreamInfo,
+    setIsStreamLoading,
     clearSeekTarget,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      volume: s.volume,
+      isMuted: s.isMuted,
+      seekTarget: s.seekTarget,
+      setProgress: s.setProgress,
+      setDuration: s.setDuration,
+      nextTrack: s.nextTrack,
+      setStreamInfo: s.setStreamInfo,
+      setIsStreamLoading: s.setIsStreamLoading,
+      clearSeekTarget: s.clearSeekTarget,
+    }))
+  );
+
+  const beginStreamLoading = useCallback(
+    (reset = false) => {
+      if (!reset && isLoadingStreamRef.current) return;
+      if (loadingTimerRef.current !== null) {
+        window.clearTimeout(loadingTimerRef.current);
+        loadingTimerRef.current = null;
+      }
+      isLoadingStreamRef.current = true;
+      if (reset && usePlayerStore.getState().isStreamLoading) {
+        setIsStreamLoading(false);
+      }
+      const nativeSettings = useNativeAudioSettingsStore.getState();
+      const playerState = usePlayerStore.getState();
+      const isLossless =
+        playerState.quality === 'flac' && (playerState.currentTrack?.has_flac ?? false);
+      const isDseeExpected =
+        nativeSettings.useNativeAudio &&
+        nativeSettings.dseeEnabled &&
+        !(nativeSettings.bypassLossless && isLossless);
+      const delayMs = isDseeExpected ? 0 : 1000;
+
+      if (delayMs === 0) {
+        setIsStreamLoading(true);
+        return;
+      }
+
+      loadingTimerRef.current = window.setTimeout(() => {
+        loadingTimerRef.current = null;
+        if (isLoadingStreamRef.current) {
+          setIsStreamLoading(true);
+        }
+      }, delayMs);
+    },
+    [setIsStreamLoading]
+  );
+
+  const endStreamLoading = useCallback(() => {
+    isLoadingStreamRef.current = false;
+    if (loadingTimerRef.current !== null) {
+      window.clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    }
+    if (usePlayerStore.getState().isStreamLoading) {
+      setIsStreamLoading(false);
+    }
+  }, [setIsStreamLoading]);
 
   const destroyDeckHls = useCallback((deckId: DeckId) => {
     const hls = hlsRefs.current[deckId];
@@ -105,7 +176,7 @@ export function useAudioPlayer() {
       }
       setDeckGain(deckId, 0);
     },
-    [destroyDeckHls]
+    [destroyDeckHls, endStreamLoading]
   );
 
   const cancelCrossfade = useCallback(() => {
@@ -174,6 +245,36 @@ export function useAudioPlayer() {
       const audio = deckAudioRefs.current[deckId];
       if (!audio) return;
 
+      if (useNativeAudioSettingsStore.getState().useNativeAudio) {
+        destroyDeckHls(0);
+        destroyDeckHls(1);
+        stopDeck(0);
+        stopDeck(1);
+        const state = usePlayerStore.getState();
+        useNativeAudioSettingsStore.getState().setLiveDseeInfo(null);
+        useNativeAudioSettingsStore.getState().syncToBackend();
+        nativeAwaitingInvokeRef.current = true;
+        invoke('native_audio_play', {
+          url: streamUrl,
+          quality: state.quality,
+          volume: state.volume,
+          muted: state.isMuted,
+          startPaused: !state.isPlaying,
+        })
+          .then(() => {
+            nativeAwaitingInvokeRef.current = false;
+            if (startTime > 0.5) {
+              invoke('native_audio_seek', { seconds: startTime }).catch(() => {});
+            }
+          })
+          .catch((err) => {
+            nativeAwaitingInvokeRef.current = false;
+            console.error('[NativeAudio] Play failed:', err);
+            endStreamLoading();
+          });
+        return;
+      }
+
       destroyDeckHls(deckId);
 
       const markIncomingPlaying = () => {
@@ -186,7 +287,10 @@ export function useAudioPlayer() {
       if (streamUrl.includes('.m3u8') && Hls.isSupported()) {
         const hls = new Hls({
           enableWorker: false,
-          lowLatencyMode: true,
+          lowLatencyMode: false,
+          backBufferLength: 15,
+          maxBufferLength: 20,
+          maxMaxBufferLength: 30,
           loader: CustomHlsLoader as any,
         });
 
@@ -314,7 +418,7 @@ export function useAudioPlayer() {
           .catch((err) => console.warn('[Audio Player] Play error:', err));
       }
     },
-    [destroyDeckHls]
+    [destroyDeckHls, endStreamLoading]
   );
 
   // Initialize dual HTML5 Audio decks once
@@ -403,14 +507,39 @@ export function useAudioPlayer() {
         nextTrack(false);
       };
 
+      const onCanPlayOrPlaying = () => {
+        if (deckId !== activeDeckRef.current) return;
+        endStreamLoading();
+      };
+
+      const onWaiting = () => {
+        if (deckId !== activeDeckRef.current) return;
+        if (usePlayerStore.getState().isPlaying) {
+          beginStreamLoading(false);
+        }
+      };
+
+      const onError = () => {
+        if (deckId !== activeDeckRef.current) return;
+        endStreamLoading();
+      };
+
       audio.addEventListener('timeupdate', onTimeUpdate);
       audio.addEventListener('loadedmetadata', onLoadedMetadata);
       audio.addEventListener('ended', onEnded);
+      audio.addEventListener('canplay', onCanPlayOrPlaying);
+      audio.addEventListener('playing', onCanPlayOrPlaying);
+      audio.addEventListener('waiting', onWaiting);
+      audio.addEventListener('error', onError);
 
       return () => {
         audio.removeEventListener('timeupdate', onTimeUpdate);
         audio.removeEventListener('loadedmetadata', onLoadedMetadata);
         audio.removeEventListener('ended', onEnded);
+        audio.removeEventListener('canplay', onCanPlayOrPlaying);
+        audio.removeEventListener('playing', onCanPlayOrPlaying);
+        audio.removeEventListener('waiting', onWaiting);
+        audio.removeEventListener('error', onError);
       };
     };
 
@@ -418,6 +547,7 @@ export function useAudioPlayer() {
     const cleanup1 = makeHandlers(1, audio1);
 
     return () => {
+      endStreamLoading();
       if (fadeRafRef.current !== null) {
         cancelAnimationFrame(fadeRafRef.current);
         fadeRafRef.current = null;
@@ -429,7 +559,7 @@ export function useAudioPlayer() {
       cleanup0();
       cleanup1();
     };
-  }, [setProgress, setDuration, nextTrack, stopDeck, startCrossfadeLoop, destroyDeckHls]);
+  }, [setProgress, setDuration, nextTrack, stopDeck, startCrossfadeLoop, destroyDeckHls, beginStreamLoading, endStreamLoading]);
 
   // Apply user-initiated seek to active deck
   useEffect(() => {
@@ -454,6 +584,21 @@ export function useAudioPlayer() {
     const deckId = activeDeckRef.current;
     const audio = deckAudioRefs.current[deckId];
     if (!audio) return;
+
+    if (useNativeAudioSettingsStore.getState().useNativeAudio) {
+      if (activeTrackIdRef.current === currentTrack?.id) {
+        if (usePlayerStore.getState().isPlaying) {
+          beginStreamLoading(false);
+        }
+        invoke('native_audio_seek', { seconds: seekTarget }).catch((err) => {
+          console.warn('[NativeAudio] Seek error:', err);
+          endStreamLoading();
+        });
+        setProgress(seekTarget);
+      }
+      clearSeekTarget();
+      return;
+    }
 
     if (activeTrackIdRef.current === currentTrack?.id) {
       cancelCrossfade();
@@ -482,6 +627,9 @@ export function useAudioPlayer() {
         destroyDeckHls(activeDeck);
         if (!initialRestorePendingRef.current) {
           clearAudioSource(audio);
+          if (useNativeAudioSettingsStore.getState().useNativeAudio) {
+            invoke('native_audio_stop').catch(() => {});
+          }
           setProgress(0);
           clearSeekTarget();
         }
@@ -511,6 +659,9 @@ export function useAudioPlayer() {
       }
 
       loadingTrackIdRef.current = currentTrack.id;
+      if (!isCrossfadeTransition && usePlayerStore.getState().isPlaying) {
+        beginStreamLoading(true);
+      }
       try {
         const preferredQuality = usePlayerStore.getState().quality;
         const streamInfo = await getStreamUrl(currentTrack.id, preferredQuality);
@@ -536,6 +687,7 @@ export function useAudioPlayer() {
         attachStream(targetDeck, streamInfo.url, startTime);
       } catch (err) {
         console.error('[Audio Player] Failed to fetch stream URL:', err);
+        endStreamLoading();
         if (pendingCrossfadeRef.current?.incomingDeck === targetDeck) {
           cancelCrossfade();
         }
@@ -581,10 +733,16 @@ export function useAudioPlayer() {
       const savedProgress = usePlayerStore.getState().progress || 0;
       const preferredQuality = usePlayerStore.getState().quality;
       loadingTrackIdRef.current = track.id;
+      if (usePlayerStore.getState().isPlaying) {
+        beginStreamLoading(true);
+      }
 
       getStreamUrl(track.id, preferredQuality)
         .then((streamInfo) => {
-          if (useSberCastStore.getState().isConnected) return;
+          if (useSberCastStore.getState().isConnected) {
+            endStreamLoading();
+            return;
+          }
           setStreamInfo(streamInfo);
           const state = usePlayerStore.getState();
           setMasterVolume(state.isMuted ? 0 : state.volume);
@@ -597,7 +755,10 @@ export function useAudioPlayer() {
             targetAudio.play().catch((err) => console.warn('[Audio Player] Resume local playback error:', err));
           }
         })
-        .catch((err) => console.error('[Audio Player] Failed to load local stream after SberCast disconnect:', err))
+        .catch((err) => {
+          console.error('[Audio Player] Failed to load local stream after SberCast disconnect:', err);
+          endStreamLoading();
+        })
         .finally(() => {
           if (loadingTrackIdRef.current === track.id) {
             loadingTrackIdRef.current = null;
@@ -605,6 +766,7 @@ export function useAudioPlayer() {
         });
     } else if (!wasConnected && isSberCastConnected) {
       console.log('[Audio Player] SberCast connected, capturing volume and muting local audio...');
+      endStreamLoading();
       // Save current desktop volume before capturing for SberCast
       savePreCastVolume();
 
@@ -653,6 +815,24 @@ export function useAudioPlayer() {
       return;
     }
 
+    if (useNativeAudioSettingsStore.getState().useNativeAudio) {
+      audio.pause();
+      if (isPlaying) {
+        if (currentTrack && activeTrackIdRef.current === currentTrack.id) {
+          invoke('native_audio_resume').catch((err) =>
+            console.warn('[NativeAudio] Resume error:', err)
+          );
+          return;
+        }
+        // Otherwise fall through to fetch stream URL and start native playback
+      } else {
+        invoke('native_audio_pause').catch((err) =>
+          console.warn('[NativeAudio] Pause error:', err)
+        );
+        return;
+      }
+    }
+
     if (isPlaying) {
       resumeAudioContext();
       const isLoadedForCurrentTrack =
@@ -675,6 +855,7 @@ export function useAudioPlayer() {
         const preferredQuality = usePlayerStore.getState().quality;
         const currentProgress = usePlayerStore.getState().progress || 0;
         loadingTrackIdRef.current = currentTrack.id;
+        beginStreamLoading(true);
 
         getStreamUrl(currentTrack.id, preferredQuality)
           .then((streamInfo) => {
@@ -685,7 +866,10 @@ export function useAudioPlayer() {
             activeTrackIdRef.current = currentTrack.id;
             attachStream(deckId, streamInfo.url, currentProgress);
           })
-          .catch((err) => console.error('[Audio Player] Failed to fetch stream URL on play:', err))
+          .catch((err) => {
+            console.error('[Audio Player] Failed to fetch stream URL on play:', err);
+            endStreamLoading();
+          })
           .finally(() => {
             if (loadingTrackIdRef.current === currentTrack.id) {
               loadingTrackIdRef.current = null;
@@ -693,6 +877,7 @@ export function useAudioPlayer() {
           });
       }
     } else {
+      endStreamLoading();
       cancelCrossfade();
       if (audio.src || hlsRefs.current[deckId]) {
         audio.pause();
@@ -709,10 +894,139 @@ export function useAudioPlayer() {
         useSberCastStore.setState({ speakerVolume: targetVol, speakerMuted: isMuted });
         sbercastSetVolume(targetVol).catch((err) => console.warn('[SberCast] Set volume error:', err));
       }
+    } else if (useNativeAudioSettingsStore.getState().useNativeAudio) {
+      invoke('native_audio_set_volume', { volume, muted: isMuted }).catch(() => {});
     } else {
       setMasterVolume(isMuted ? 0 : volume);
     }
   }, [volume, isMuted]);
+
+  // Native audio engine event listeners & DSEE settings sync
+  const useNativeAudio = useNativeAudioSettingsStore((s) => s.useNativeAudio);
+  useEffect(() => {
+    useNativeAudioSettingsStore.getState().syncToBackend();
+    if (!useNativeAudio) {
+      useNativeAudioSettingsStore.getState().setLiveDseeInfo(null);
+      invoke('native_audio_stop').catch(() => {});
+      return;
+    }
+
+    let unlistenState: (() => void) | undefined;
+    let unlistenLevels: (() => void) | undefined;
+    let unlistenEnded: (() => void) | undefined;
+    let unlistenError: (() => void) | undefined;
+
+    listen<{
+      energy: number;
+      bass: number;
+      mid: number;
+      treble: number;
+    }>('native-audio-levels', (event) => {
+      if (!useNativeAudioSettingsStore.getState().useNativeAudio) return;
+      setNativeAudioLevels(event.payload);
+    }).then((fn) => {
+      unlistenLevels = fn;
+    });
+
+    listen<{
+      position: number;
+      duration: number;
+      isPlaying: boolean;
+      inputRate: number;
+      outputRate: number;
+      dspActive: boolean;
+      dseeProcessing?: boolean;
+      f76Active: boolean;
+      f80Active: boolean;
+      energy: number;
+      bass: number;
+      mid: number;
+      treble: number;
+    }>('native-audio-state', (event) => {
+      if (!useNativeAudioSettingsStore.getState().useNativeAudio) return;
+      if (
+        isLoadingStreamRef.current &&
+        loadingTrackIdRef.current === null &&
+        !nativeAwaitingInvokeRef.current
+      ) {
+        endStreamLoading();
+      }
+      const p = event.payload;
+      setProgress(p.position);
+      if (p.duration > 0 && Math.abs(p.duration - usePlayerStore.getState().duration) > 0.5) {
+        setDuration(p.duration);
+      }
+      useNativeAudioSettingsStore.getState().setLiveDseeInfo({
+        dspActive: p.dspActive,
+        dseeProcessing: Boolean(p.dseeProcessing),
+        inputRate: p.inputRate,
+        outputRate: p.outputRate,
+        f76Active: p.f76Active,
+        f80Active: p.f80Active,
+      });
+    }).then((fn) => {
+      unlistenState = fn;
+    });
+
+    listen('native-audio-ended', () => {
+      if (!useNativeAudioSettingsStore.getState().useNativeAudio) return;
+      resetNativeAudioLevels();
+      const { repeat } = usePlayerStore.getState();
+      if (repeat === 'one') {
+        invoke('native_audio_seek', { seconds: 0 }).catch(() => {});
+        setProgress(0);
+      } else {
+        nextTrack();
+      }
+    }).then((fn) => {
+      unlistenEnded = fn;
+    });
+
+    listen<{ message: string }>('native-audio-error', (event) => {
+      console.error('[NativeAudio] Backend error:', event.payload?.message);
+      const state = usePlayerStore.getState();
+      const curr = state.currentTrack;
+      if (
+        curr &&
+        state.quality === 'flac' &&
+        nativeFallbackTrackIdRef.current !== curr.id
+      ) {
+        nativeFallbackTrackIdRef.current = curr.id;
+        console.warn('[NativeAudio] Falling back from FLAC to HQ (high) stream for DSEE HX...');
+        getStreamUrl(curr.id, 'high')
+          .then((fallbackInfo) => {
+            if (usePlayerStore.getState().currentTrack?.id !== curr.id) return;
+            setStreamInfo(fallbackInfo);
+            invoke('native_audio_play', {
+              url: fallbackInfo.url,
+              quality: 'high',
+              volume: state.volume,
+              muted: state.isMuted,
+              startPaused: !usePlayerStore.getState().isPlaying,
+            }).catch((err) => {
+              console.error('[NativeAudio] Fallback play failed:', err);
+              endStreamLoading();
+            });
+          })
+          .catch((err) => {
+            console.error('[NativeAudio] Fallback getStreamUrl failed:', err);
+            endStreamLoading();
+          });
+      } else {
+        endStreamLoading();
+      }
+    }).then((fn) => {
+      unlistenError = fn;
+    });
+
+    return () => {
+      unlistenState?.();
+      unlistenLevels?.();
+      unlistenEnded?.();
+      unlistenError?.();
+      resetNativeAudioLevels();
+    };
+  }, [useNativeAudio, setProgress, setDuration, nextTrack]);
 
   // Continuous progress ticker when SberCast is connected and playing
   useEffect(() => {

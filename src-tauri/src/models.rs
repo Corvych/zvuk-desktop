@@ -476,8 +476,105 @@ pub struct MusicRecommendationItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RecentItem {
+    pub id: String,
+    pub item_type: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_urls: Option<Vec<String>>,
+    pub palette: Option<String>,
+    pub explicit: bool,
+    pub last_listening_dttm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artists: Option<Vec<TrackArtist>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_wave: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ArtistRadioResult {
     pub cursor: u32,
     pub tracks: Vec<Track>,
 }
+
+// ─── User Statistics ────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UserStatisticsResponse {
+    pub update_datetime: Option<String>,
+    pub segment: Option<UserStatisticsSegment>,
+    pub statistics: Vec<PeriodStatisticsData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserStatisticsSegment {
+    pub title: String,
+    pub subtitle: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodStatisticsData {
+    pub period: String,
+    pub data: Vec<PlatformStatisticsData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformStatisticsData {
+    pub app: String,
+    pub listening_stats: Vec<ListeningContentTypeStat>,
+    pub top_artists_stats: Vec<TopArtistStat>,
+    pub top_tracks_stats: Vec<TopTrackStat>,
+    pub top_genres_stats: Vec<TopGenreStat>,
+    pub total_listening_time: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningContentTypeStat {
+    pub content_type: String,
+    pub listening_time: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopArtistStat {
+    pub id: Option<String>,
+    pub title: String,
+    pub image_url: Option<String>,
+    pub palette: Option<String>,
+    pub listening_time: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopTrackStat {
+    pub id: Option<String>,
+    pub title: String,
+    pub artist_name: Option<String>,
+    pub artist_id: Option<String>,
+    pub cover_url: Option<String>,
+    pub palette: Option<String>,
+    pub duration: Option<u32>,
+    pub listening_time: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopGenreStat {
+    pub id: Option<String>,
+    pub name: String,
+    pub rname: Option<String>,
+    pub playlist_id: Option<String>,
+    pub listening_time: u64,
+}
+
 

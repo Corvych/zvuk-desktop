@@ -1,6 +1,6 @@
 [package]
 name = "zvuk-desktop"
-version = "0.0.7"
+version = "0.0.8"
 description = "Desktop player for Zvuk streaming service"
 authors = ["Corvych"]
 edition = "2021"
@@ -33,9 +33,16 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+dsee-kern = { path = "dsee-kern" }
+cpal = "0.15"
+symphonia = { version = "0.5", features = ["aac", "flac", "mp3", "isomp4", "pcm", "wav"] }
+aes = "0.8"
+cbc = "0.1"
+ringbuf = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
+windows-core = "0.61"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.61"
@@ -66,3 +73,6 @@ features = [
     "Win32_Networking_WinSock",
 ]
 
+
+[profile.dev.package.dsee-kern]
+opt-level = 3

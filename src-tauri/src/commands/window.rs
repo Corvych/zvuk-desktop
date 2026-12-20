@@ -25,6 +25,11 @@ pub async fn window_start_dragging(window: tauri::Window) {
 }
 
 #[tauri::command]
+pub async fn window_set_title(window: tauri::Window, title: String) {
+    let _ = window.set_title(&title);
+}
+
+#[tauri::command]
 pub async fn update_taskbar_playback(is_playing: bool, can_prev: bool, can_next: bool) {
     #[cfg(windows)]
     crate::taskbar::update_taskbar_playback(is_playing, can_prev, can_next);

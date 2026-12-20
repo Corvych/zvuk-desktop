@@ -1,10 +1,13 @@
 import { useState, useRef, useEffect } from 'react';
 import { usePlayerStore } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { getPersonalWave, getArtistRadio, getTrackRadio, type PersonalWaveOptions } from '../../../api';
 import { useAudioReactive } from '../../player/useAudioReactive';
 import { WaveTunerModal, type WaveTunerState } from './WaveTunerModal';
 import { computeWaveMood } from '../utils/waveMood';
 import { extractMonetThemeFromPalette, extractMonetFromImage, type MonetTheme } from '../../../lib/monetPalette';
+import '../../../lib/liquidglass/components.js';
+import { createGlass } from '../../../lib/liquidglass/liquid-glass.js';
 
 function StreamStageBars({ isPlaying, color }: { isPlaying: boolean; color: string }) {
   return (
@@ -34,6 +37,7 @@ export function SilaZvukaHero() {
     waveArtist,
     waveTrack,
     waveMood,
+    waveOptions,
     setWaveMood,
     togglePlay,
     startWave,
@@ -41,7 +45,25 @@ export function SilaZvukaHero() {
     startTrackWave,
     setWaveOptions,
     nextTrack,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      isWaveMode: s.isWaveMode,
+      waveType: s.waveType,
+      waveArtist: s.waveArtist,
+      waveTrack: s.waveTrack,
+      waveMood: s.waveMood,
+      waveOptions: s.waveOptions,
+      setWaveMood: s.setWaveMood,
+      togglePlay: s.togglePlay,
+      startWave: s.startWave,
+      startArtistWave: s.startArtistWave,
+      startTrackWave: s.startTrackWave,
+      setWaveOptions: s.setWaveOptions,
+      nextTrack: s.nextTrack,
+    }))
+  );
 
   const [loading, setLoading] = useState(false);
   const [showTuner, setShowTuner] = useState(false);
@@ -49,6 +71,12 @@ export function SilaZvukaHero() {
   const [isPinned, setIsPinned] = useState(false);
   const [monetTheme, setMonetTheme] = useState<MonetTheme | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const playFillRef = useRef<HTMLSpanElement>(null);
+  const pauseBar1Ref = useRef<HTMLSpanElement>(null);
+  const pauseBar2Ref = useRef<HTMLSpanElement>(null);
+  const playCanvasRef = useRef<HTMLCanvasElement>(null);
+  const pauseCanvas1Ref = useRef<HTMLCanvasElement>(null);
+  const pauseCanvas2Ref = useRef<HTMLCanvasElement>(null);
 
   const isFavoriteFlow =
     isWaveMode &&
@@ -95,8 +123,9 @@ export function SilaZvukaHero() {
     };
   }, [showMenu]);
 
-  const handleStartWave = async (customOptions?: PersonalWaveOptions) => {
-    if (isWaveMode && currentTrack) {
+  const handleStartWave = async (customOptions?: PersonalWaveOptions, forceRestart = false) => {
+    if (loading) return;
+    if (!forceRestart && isWaveMode && currentTrack) {
       togglePlay();
       return;
     }
@@ -133,7 +162,7 @@ export function SilaZvukaHero() {
 
     try {
       setLoading(true);
-      const opts = customOptions || null;
+      const opts = customOptions ?? waveOptions ?? null;
       const waveTypeParam = waveMood?.discovery === 'favorite' ? 'FAVTRACKS' : null;
       const tracks = await getPersonalWave(null, 15, opts || undefined, 'AMAZME', waveTypeParam);
       if (tracks && tracks.length > 0) {
@@ -208,15 +237,125 @@ export function SilaZvukaHero() {
   useAudioReactive(stageRef);
 
   const isCurrentlyInWave = isWaveMode && !!currentTrack;
+  const showPauseBars = !loading && isPlaying && isCurrentlyInWave;
+
+  useEffect(() => {
+    if (loading) return;
+
+    const glassInstances: Array<{ destroy: () => void }> = [];
+    const targets: Array<{ canvas: HTMLCanvasElement | null; w: number; h: number }> = [];
+
+    if (showPauseBars) {
+      for (const canvas of [pauseCanvas1Ref.current, pauseCanvas2Ref.current]) {
+        if (!canvas) continue;
+        glassInstances.push(
+          createGlass(canvas, {
+            mode: 'content',
+            fit: true,
+            clip: true,
+            radius: 31,
+            refraction: 28,
+            bezel: 0.9,
+            curvature: 3.5,
+            ior: 1.6,
+            chroma: 0.18,
+            blur: 0,
+            specular: 0.2,
+          })
+        );
+      }
+      targets.push(
+        { canvas: pauseCanvas1Ref.current, w: 62, h: 196 },
+        { canvas: pauseCanvas2Ref.current, w: 62, h: 196 }
+      );
+    } else if (playFillRef.current) {
+      glassInstances.push(
+        createGlass(playFillRef.current, {
+          mode: 'content',
+          fit: true,
+          radius: 44,
+          refraction: 60,
+          bezel: 0.9,
+          curvature: 3.5,
+          ior: 1.6,
+          chroma: 0.18,
+          blur: 0,
+          specular: 0,
+        })
+      );
+      targets.push({ canvas: playCanvasRef.current, w: 260, h: 260 });
+    }
+
+    let rafId = 0;
+    let lastDraw = 0;
+
+    const syncFromAurora = (now: number) => {
+      rafId = requestAnimationFrame(syncFromAurora);
+      if (now - lastDraw < 33) return;
+      lastDraw = now;
+
+      const aurora = document.querySelector('.app-backdrop-aurora__canvas') as HTMLCanvasElement | null;
+      if (!aurora || aurora.width === 0 || aurora.height === 0) return;
+      const ar = aurora.getBoundingClientRect();
+      if (ar.width <= 0 || ar.height <= 0) return;
+
+      const scaleX = aurora.width / ar.width;
+      const scaleY = aurora.height / ar.height;
+
+      for (const { canvas, w, h } of targets) {
+        if (!canvas) continue;
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
+
+        const br = canvas.getBoundingClientRect();
+        const sx = Math.max(0, Math.min(aurora.width - 1, (br.left - ar.left) * scaleX));
+        const sy = Math.max(0, Math.min(aurora.height - 1, (br.top - ar.top) * scaleY));
+        const sw = Math.max(1, Math.min(aurora.width - sx, br.width * scaleX));
+        const sh = Math.max(1, Math.min(aurora.height - sy, br.height * scaleY));
+
+        // Ambient emerald base matching .app-backdrop-aurora__layer1 + .stream-stage__glow-layer1
+        // so troughs in the WebGL aurora never turn pure black
+        const moodRgb =
+          getComputedStyle(stageRef.current || document.documentElement)
+            .getPropertyValue('--wave-mood-rgb')
+            .trim() || '112, 220, 85';
+        const grad = ctx.createRadialGradient(w * 0.45, h * 0.4, 4, w * 0.5, h * 0.5, Math.max(w, h) * 0.85);
+        grad.addColorStop(0, `rgba(${moodRgb}, 0.32)`);
+        grad.addColorStop(0.55, `rgba(${moodRgb}, 0.16)`);
+        grad.addColorStop(1, '#0c1810');
+        ctx.fillStyle = '#0c1810';
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+
+        ctx.drawImage(aurora, sx, sy, sw, sh, 0, 0, w, h);
+
+        // Smoked dark glass tint over bright aurora moments
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+        ctx.fillRect(0, 0, w, h);
+      }
+    };
+
+    rafId = requestAnimationFrame(syncFromAurora);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      for (const inst of glassInstances) inst.destroy();
+    };
+  }, [loading, showPauseBars]);
 
   return (
     <div
       ref={stageRef}
       className={`stream-stage ${isPlaying ? 'stream-stage--playing' : ''}`}
+      data-lg-backdrop=".stream-stage__lg-backdrop"
       style={{
         '--wave-mood-rgb': monetTheme ? monetTheme.glowRgb : undefined,
       } as React.CSSProperties}
     >
+      <div className="stream-stage__lg-backdrop" aria-hidden="true" />
       {/* Dynamic Typography:
           1. If in artist wave mode: "В стиле [артист]"
           2. If custom wave mood: "Ваша [настроение] Сила Звука"
@@ -416,36 +555,49 @@ export function SilaZvukaHero() {
       <div className="stream-stage__footer">
         <div className="stream-stage__left-btns">
           {waveType === 'artist' || waveType === 'track' || isFavoriteFlow ? (
-            <button
-              type="button"
-              className="stream-stage__reset-btn"
+            <lg-button
+              key="reset-flow"
+              className="stream-stage__lg-pill"
               onClick={handleResetWave}
               title="Вернуться к персональному потоку"
-              style={{
-                borderColor: monetTheme ? `rgba(${monetTheme.glowRgb}, 0.45)` : undefined,
-                color: monetTheme ? monetTheme.accentColor : undefined,
-                transition: 'all 0.3s ease-out',
-              }}
+              refraction="48"
+              bezel="0.9"
+              curvature="3.5"
+              chroma="0.18"
+              blur="0"
+              specular="0.2"
             >
               Мой поток
-            </button>
+            </lg-button>
           ) : waveMood ? (
             <>
               {/* Pill button: "Сбросить" */}
-              <button
-                type="button"
-                className="stream-stage__reset-btn"
+              <lg-button
+                key="reset-mood"
+                className="stream-stage__lg-pill"
                 onClick={handleResetWave}
+                refraction="48"
+                bezel="0.9"
+                curvature="3.5"
+                chroma="0.18"
+                blur="0"
+                specular="0.2"
               >
                 Сбросить
-              </button>
+              </lg-button>
 
               {/* Pin button */}
-              <button
-                type="button"
-                className={`stream-stage__circle-btn ${isPinned ? 'stream-stage__circle-btn--active' : ''}`}
+              <lg-button
+                key="pin-wave"
+                className={`stream-stage__lg-circle ${isPinned ? 'stream-stage__lg-circle--active' : ''}`}
                 onClick={() => setIsPinned(!isPinned)}
                 title={isPinned ? 'Открепить волну' : 'Закрепить волну'}
+                refraction="48"
+                bezel="0.9"
+                curvature="3.5"
+                chroma="0.18"
+                blur="0"
+                specular="0.2"
               >
                 <svg
                   width="18"
@@ -460,54 +612,58 @@ export function SilaZvukaHero() {
                   <line x1="12" y1="17" x2="12" y2="22"></line>
                   <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path>
                 </svg>
-              </button>
+              </lg-button>
             </>
           ) : (
             /* Pill button: "Настроить" */
-            <button
-              type="button"
-              className={`stream-stage__tune-btn ${showTuner ? 'stream-stage__tune-btn--active' : ''}`}
+            <lg-button
+              key="tune-flow"
+              className={`stream-stage__lg-pill ${showTuner ? 'stream-stage__lg-pill--active' : ''}`}
               onClick={() => setShowTuner(!showTuner)}
+              refraction="48"
+              bezel="0.9"
+              curvature="3.5"
+              chroma="0.18"
+              blur="0"
+              specular="0.2"
             >
               Настроить
-            </button>
+            </lg-button>
           )}
 
           {/* Circle button: "•••" */}
           <div style={{ position: 'relative' }} ref={menuRef}>
-            <button
-              type="button"
-              className="stream-stage__circle-btn"
+            <lg-button
+              key={`more-${waveType}-${waveMood?.activeRgb ?? ''}-${monetTheme?.glowRgb ?? ''}`}
+              className="stream-stage__lg-circle"
               onClick={() => setShowMenu(!showMenu)}
               title="Дополнительно"
+              refraction="48"
+              bezel="0.9"
+              curvature="3.5"
+              chroma="0.18"
+              blur="0"
+              specular="0.2"
             >
               <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
                 <circle cx="5" cy="12" r="2" />
                 <circle cx="12" cy="12" r="2" />
                 <circle cx="19" cy="12" r="2" />
               </svg>
-            </button>
+            </lg-button>
 
             {/* Dropdown Menu */}
             {showMenu && (
-              <div
-                style={{
-                  position: 'absolute',
-                  bottom: '56px',
-                  left: 0,
-                  minWidth: '230px',
-                  whiteSpace: 'nowrap',
-                  background: 'var(--bg-elevated)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '6px',
-                  boxShadow: 'var(--shadow-lg)',
-                  zIndex: 20,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '4px',
-                  backdropFilter: 'blur(16px)',
-                }}
+              <lg-panel
+                key={`${isCurrentlyInWave}-${waveType}-${waveMood?.activeRgb ?? ''}-${monetTheme?.glowRgb ?? ''}`}
+                className="stream-stage__lg-menu"
+                radius="18"
+                refraction="24"
+                bezel="0.35"
+                curvature="4"
+                chroma="0.1"
+                blur="2"
+                specular="0.4"
               >
                 <button
                   className="btn btn--ghost"
@@ -576,9 +732,10 @@ export function SilaZvukaHero() {
                     width: '100%',
                     color: 'var(--text-primary)',
                   }}
+                  disabled={loading}
                   onClick={() => {
                     setShowMenu(false);
-                    handleStartWave();
+                    handleStartWave(undefined, true);
                   }}
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, opacity: 0.85 }}>
@@ -615,42 +772,68 @@ export function SilaZvukaHero() {
                     <span>Обычный персональный поток</span>
                   </button>
                 )}
-              </div>
+              </lg-panel>
             )}
           </div>
         </div>
-
-        {/* Big White Circular Play/Pause Button */}
-        <button
-          type="button"
-          className="stream-stage__play-btn"
-          disabled={loading}
-          onClick={() => handleStartWave()}
-          title={isPlaying && isCurrentlyInWave ? 'Пауза' : 'Слушать персональный поток'}
-        >
-          {loading ? (
-            <div
-              style={{
-                width: '24px',
-                height: '24px',
-                border: '2.5px solid rgba(0,0,0,0.2)',
-                borderTopColor: '#000000',
-                borderRadius: '50%',
-                animation: 'spin 0.8s linear infinite',
-              }}
-            />
-          ) : isPlaying && isCurrentlyInWave ? (
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-              <rect x="6" y="5" width="4" height="14" rx="1" />
-              <rect x="14" y="5" width="4" height="14" rx="1" />
-            </svg>
-          ) : (
-            <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" style={{ marginLeft: '3px' }}>
-              <path d="M8 5V19L19 12L8 5Z" />
-            </svg>
-          )}
-        </button>
       </div>
+
+      {/* Glass Play/Pause Button */}
+      <button
+        type="button"
+        className="stream-stage__play-btn"
+        disabled={loading}
+        onClick={() => handleStartWave()}
+        title={isPlaying && isCurrentlyInWave ? 'Пауза' : 'Слушать персональный поток'}
+      >
+        {loading ? (
+          <div
+            style={{
+              width: '42px',
+              height: '42px',
+              border: '3px solid rgba(255, 255, 255, 0.2)',
+              borderTopColor: '#FFFFFF',
+              borderRadius: '50%',
+              animation: 'spin 0.8s linear infinite',
+            }}
+          />
+        ) : showPauseBars ? (
+          <span className="stream-stage__glass-pause" aria-hidden="true">
+            <span ref={pauseBar1Ref} className="stream-stage__glass-pause-bar">
+              <canvas ref={pauseCanvas1Ref} className="stream-stage__lg-copy" />
+            </span>
+            <span ref={pauseBar2Ref} className="stream-stage__glass-pause-bar">
+              <canvas ref={pauseCanvas2Ref} className="stream-stage__lg-copy" />
+            </span>
+          </span>
+        ) : (
+          <span className="stream-stage__glass-play" aria-hidden="true">
+            <span ref={playFillRef} className="stream-stage__glass-play-fill">
+              <canvas ref={playCanvasRef} className="stream-stage__lg-copy" />
+            </span>
+            <svg
+              width="260"
+              height="260"
+              viewBox="0 0 260 260"
+              fill="none"
+              style={{ position: 'relative', display: 'block', pointerEvents: 'none' }}
+            >
+              <defs>
+                <linearGradient id="stream-stage-glass-stroke" x1="12%" y1="10%" x2="88%" y2="88%">
+                  <stop offset="0%" stopColor="rgba(255, 255, 255, 0.42)" />
+                  <stop offset="45%" stopColor="rgba(255, 255, 255, 0.08)" />
+                  <stop offset="100%" stopColor="rgba(255, 255, 255, 0.24)" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M 65.17 33.01 L 201.83 111.99 Q 233 130 201.83 148.01 L 65.17 226.99 Q 34 245 34 209 L 34 51 Q 34 15 65.17 33.01 Z"
+                stroke="url(#stream-stage-glass-stroke)"
+                strokeWidth="1"
+              />
+            </svg>
+          </span>
+        )}
+      </button>
 
       {/* Official Zvuk Wave Tuner Modal */}
       <WaveTunerModal

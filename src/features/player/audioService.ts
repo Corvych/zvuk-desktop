@@ -1,5 +1,6 @@
 // Dual-deck HTMLAudioElement and Web Audio API Analyser/GainNode singleton
 // Supports smooth equal-power crossfades and shared FFT sampling for visualizations.
+import { useNativeAudioSettingsStore } from '../settings/nativeAudioSettingsStore';
 
 export type DeckId = 0 | 1;
 
@@ -190,4 +191,87 @@ export function resumeAudioContext() {
   if (audioContext && audioContext.state === 'suspended') {
     audioContext.resume().catch(() => {});
   }
+}
+
+export interface AudioBandLevels {
+  bass: number;
+  mid: number;
+  treble: number;
+  energy: number;
+}
+
+const nativeLevels: AudioBandLevels & { updatedAt: number } = {
+  bass: 0,
+  mid: 0,
+  treble: 0,
+  energy: 0,
+  updatedAt: 0,
+};
+
+export function setNativeAudioLevels(levels: AudioBandLevels) {
+  nativeLevels.bass = levels.bass;
+  nativeLevels.mid = levels.mid;
+  nativeLevels.treble = levels.treble;
+  nativeLevels.energy = levels.energy;
+  nativeLevels.updatedAt = performance.now();
+}
+
+export function resetNativeAudioLevels() {
+  nativeLevels.bass = 0;
+  nativeLevels.mid = 0;
+  nativeLevels.treble = 0;
+  nativeLevels.energy = 0;
+  nativeLevels.updatedAt = 0;
+}
+
+/**
+ * Unified 3-band + energy sampler for both Web Audio and Rust Native Audio pipelines.
+ * Returns null during silence or when no active signal is present.
+ */
+export function sampleAudioBands(freqArray: Uint8Array): AudioBandLevels | null {
+  if (useNativeAudioSettingsStore.getState().useNativeAudio) {
+    if (performance.now() - nativeLevels.updatedAt > 350) {
+      return null;
+    }
+    if (
+      nativeLevels.bass <= 0.002 &&
+      nativeLevels.mid <= 0.002 &&
+      nativeLevels.treble <= 0.002 &&
+      nativeLevels.energy <= 0.002
+    ) {
+      return null;
+    }
+    return {
+      bass: nativeLevels.bass,
+      mid: nativeLevels.mid,
+      treble: nativeLevels.treble,
+      energy: nativeLevels.energy,
+    };
+  }
+
+  if (!sampleByteFrequencyData(freqArray)) {
+    return null;
+  }
+
+  let sum = 0;
+  for (let i = 1; i < 28; i++) {
+    sum += freqArray[i];
+  }
+  if (sum <= 80) {
+    return null;
+  }
+
+  const bass = (freqArray[1] + freqArray[2] + freqArray[3] + freqArray[4]) / (4 * 255);
+  const mid =
+    (freqArray[5] + freqArray[6] + freqArray[7] + freqArray[8] + freqArray[9] +
+     freqArray[10] + freqArray[11] + freqArray[12] + freqArray[13] + freqArray[14]) /
+    (10 * 255);
+  const treble =
+    (freqArray[15] + freqArray[16] + freqArray[17] + freqArray[18] + freqArray[19] +
+     freqArray[20] + freqArray[21] + freqArray[22] + freqArray[23] + freqArray[24] +
+     freqArray[25] + freqArray[26] + freqArray[27] + freqArray[28]) /
+    (14 * 255);
+  const energy = bass * 0.5 + mid * 0.35 + treble * 0.15;
+
+  return { bass, mid, treble, energy };
 }

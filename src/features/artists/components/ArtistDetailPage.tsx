@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { getArtist, getAlbum, getArtistRadio, getArtistReleases, getCoverUrl, type ArtistDetail, type ArtistRelease } from '../../../api';
 
 import { usePlayerStore } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { formatTime } from '../../../lib/formatters';
 import { ArtistLinks } from '../../../components/ArtistLinks';
@@ -95,7 +96,18 @@ export function ArtistDetailPage() {
     startArtistWave,
     setQueue,
     togglePlay,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      isWaveMode: s.isWaveMode,
+      waveType: s.waveType,
+      waveArtist: s.waveArtist,
+      startArtistWave: s.startArtistWave,
+      setQueue: s.setQueue,
+      togglePlay: s.togglePlay,
+    }))
+  );
 
   const {
     isLiked,
@@ -529,7 +541,7 @@ export function ArtistDetailPage() {
     >
       {/* ─── Artist Backdrop Photo (Frameless Right-Flank Background Bleed with Vignette) ─── */}
       {artist.imageUrl && (
-        <div className="artist-backdrop" aria-hidden="true">
+        <div className="artist-backdrop artist-backdrop--artist" data-audio-reactive="" aria-hidden="true">
           {/* Audio-reactive glow along the edge of the vignette in the colors of the displayed rim */}
           <div
             className={`artist-backdrop__glow ${isArtistInCurrentTrack ? 'artist-backdrop__glow--reactive' : ''}`}

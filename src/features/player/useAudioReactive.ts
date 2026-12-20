@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { usePlayerStore } from './playerStore';
-import { sampleByteFrequencyData } from './audioService';
+import { sampleAudioBands } from './audioService';
 import { useAppearanceSettingsStore } from '../settings/appearanceSettingsStore';
 import { useWindowFreezeStore, getIsWindowFrozen } from '../../lib/windowFreezeStore';
 
@@ -9,12 +9,36 @@ export function useAudioReactive(targetRef?: React.RefObject<HTMLElement | null>
   const enableVisualEffects = useAppearanceSettingsStore((s) => s.enableVisualEffects);
 
   useEffect(() => {
-    const root = document.documentElement;
+    const lastProps: Record<string, string> = {};
+    let cachedTargets: HTMLElement[] = [];
+    let lastTargetScan = 0;
 
-    const setProps = (key: string, val: string) => {
-      root.style.setProperty(key, val);
-      if (targetRef?.current) {
-        targetRef.current.style.setProperty(key, val);
+    const getTargets = (now: number): HTMLElement[] => {
+      if (targetRef?.current) return [targetRef.current];
+      if (now - lastTargetScan > 250 || cachedTargets.length === 0) {
+        lastTargetScan = now;
+        const nextTargets = Array.from(document.querySelectorAll<HTMLElement>('[data-audio-reactive]'));
+        if (
+          nextTargets.length !== cachedTargets.length ||
+          nextTargets.some((el, idx) => el !== cachedTargets[idx])
+        ) {
+          cachedTargets = nextTargets;
+          for (const [k, v] of Object.entries(lastProps)) {
+            for (let i = 0; i < cachedTargets.length; i++) {
+              cachedTargets[i].style.setProperty(k, v);
+            }
+          }
+        }
+      }
+      return cachedTargets;
+    };
+
+    const setProps = (key: string, val: string, now = performance.now()) => {
+      if (lastProps[key] === val) return;
+      lastProps[key] = val;
+      const targets = getTargets(now);
+      for (let i = 0; i < targets.length; i++) {
+        targets[i].style.setProperty(key, val);
       }
     };
 
@@ -49,8 +73,8 @@ export function useAudioReactive(targetRef?: React.RefObject<HTMLElement | null>
         return;
       }
 
-      // Throttling to ≥75 FPS (~11ms when focused, or ~8 FPS when window has no focus) for silky smooth audio-reactive glow and physics
-      const throttleMs = document.hasFocus() ? 11 : 120;
+      // Throttle to ~60 FPS (15ms when focused for clean vsync, ~7 FPS when unfocused)
+      const throttleMs = document.hasFocus() ? 15 : 150;
       if (now - lastUpdate < throttleMs) {
         animId = requestAnimationFrame(tick);
         return;
@@ -59,10 +83,10 @@ export function useAudioReactive(targetRef?: React.RefObject<HTMLElement | null>
 
       if (!isPlaying) {
         // Smoothly decay to calm resting aura
-        smoothedBass *= 0.88;
-        smoothedMid *= 0.88;
-        smoothedTreble *= 0.88;
-        smoothedEnergy *= 0.88;
+        smoothedBass *= 0.85;
+        smoothedMid *= 0.85;
+        smoothedTreble *= 0.85;
+        smoothedEnergy *= 0.85;
 
         if (smoothedBass < 0.005) smoothedBass = 0;
         if (smoothedMid < 0.005) smoothedMid = 0;
@@ -75,52 +99,32 @@ export function useAudioReactive(targetRef?: React.RefObject<HTMLElement | null>
         setProps('--audio-energy', smoothedEnergy.toFixed(2));
         setProps('--audio-glow-scale', (1 + smoothedBass * 0.25).toFixed(2));
         setProps('--audio-glow-opacity', (0.45 + smoothedEnergy * 0.35).toFixed(2));
+
+        // Stop rAF loop completely once decayed to rest while paused
+        if (smoothedBass === 0 && smoothedMid === 0 && smoothedTreble === 0 && smoothedEnergy === 0) {
+          isRunning = false;
+          return;
+        }
         animId = requestAnimationFrame(tick);
         return;
       }
 
       let hasRealAudio = false;
 
-      if (sampleByteFrequencyData(dataArray)) {
-        // Check signal presence across the main audible range (bins 1–28).
-        // Bin 0 is skipped: it can carry a DC-offset artifact even during silence.
-        let sum = 0;
-        for (let i = 1; i < 28; i++) {
-          sum += dataArray[i];
-        }
+      const bands = sampleAudioBands(dataArray);
+      if (bands) {
+        hasRealAudio = true;
 
-        // Noise gate: require a meaningful signal level across the audible band.
-        // With smoothingTimeConstant=0 the FFT is now raw per-frame, so sum>80
-        // across 27 bins safely rejects true silence and codec DC leakage.
-        if (sum > 80) {
-          hasRealAudio = true;
+        // Moderate attack — responsive but not jarring; longer musical tail
+        const bSpeed = bands.bass > smoothedBass ? 0.26 : 0.10;
+        const mSpeed = bands.mid > smoothedMid ? 0.22 : 0.09;
+        const tSpeed = bands.treble > smoothedTreble ? 0.22 : 0.10;
+        const eSpeed = bands.energy > smoothedEnergy ? 0.24 : 0.09;
 
-          // Bass: bins 1–4 (~344 Hz – 1.72 kHz), skip DC bin 0
-          const rawBass = (dataArray[1] + dataArray[2] + dataArray[3] + dataArray[4]) / (4 * 255);
-          // Mid: bins 5–14 (~1.72 kHz – 4.83 kHz)
-          const rawMid =
-            (dataArray[5] + dataArray[6] + dataArray[7] + dataArray[8] + dataArray[9] +
-             dataArray[10] + dataArray[11] + dataArray[12] + dataArray[13] + dataArray[14]) /
-            (10 * 255);
-          // Treble: bins 15–28 (~5.2 kHz – 9.6 kHz)
-          const rawTreble =
-            (dataArray[15] + dataArray[16] + dataArray[17] + dataArray[18] + dataArray[19] +
-             dataArray[20] + dataArray[21] + dataArray[22] + dataArray[23] + dataArray[24] +
-             dataArray[25] + dataArray[26] + dataArray[27] + dataArray[28]) /
-            (14 * 255);
-          const rawEnergy = rawBass * 0.5 + rawMid * 0.35 + rawTreble * 0.15;
-
-          // Moderate attack — responsive but not jarring; longer musical tail
-          const bSpeed = rawBass > smoothedBass ? 0.26 : 0.10;
-          const mSpeed = rawMid > smoothedMid ? 0.22 : 0.09;
-          const tSpeed = rawTreble > smoothedTreble ? 0.22 : 0.10;
-          const eSpeed = rawEnergy > smoothedEnergy ? 0.24 : 0.09;
-
-          smoothedBass += (rawBass - smoothedBass) * bSpeed;
-          smoothedMid += (rawMid - smoothedMid) * mSpeed;
-          smoothedTreble += (rawTreble - smoothedTreble) * tSpeed;
-          smoothedEnergy += (rawEnergy - smoothedEnergy) * eSpeed;
-        }
+        smoothedBass += (bands.bass - smoothedBass) * bSpeed;
+        smoothedMid += (bands.mid - smoothedMid) * mSpeed;
+        smoothedTreble += (bands.treble - smoothedTreble) * tSpeed;
+        smoothedEnergy += (bands.energy - smoothedEnergy) * eSpeed;
       }
 
       if (!hasRealAudio) {

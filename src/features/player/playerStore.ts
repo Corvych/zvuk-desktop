@@ -80,6 +80,7 @@ interface PlayerState {
 
   // Playback state
   isPlaying: boolean;
+  isStreamLoading: boolean;
   progress: number; // seconds
   duration: number; // seconds
   volume: number; // 0-1
@@ -136,6 +137,7 @@ interface PlayerState {
   previousTrack: () => void;
 
   setIsPlaying: (playing: boolean) => void;
+  setIsStreamLoading: (loading: boolean) => void;
   togglePlay: () => void;
   setProgress: (seconds: number) => void;
   setDuration: (seconds: number) => void;
@@ -176,6 +178,7 @@ export const usePlayerStore = create<PlayerState>()(
       queue: [],
       queueIndex: -1,
       isPlaying: false,
+      isStreamLoading: false,
       progress: 0,
       duration: 0,
       volume: 0.7,
@@ -406,7 +409,9 @@ export const usePlayerStore = create<PlayerState>()(
         return activeQueueFetchPromise;
       },
 
-      startWave: (initialTracks, options) =>
+      startWave: (initialTracks, options) => {
+        const firstTrack = initialTracks[0] ?? null;
+        const isSameTrack = firstTrack !== null && get().currentTrack?.id === firstTrack.id;
         set({
           isWaveMode: true,
           waveType: 'personal',
@@ -417,11 +422,12 @@ export const usePlayerStore = create<PlayerState>()(
           waveOptions: options ?? { popular: null, mood: 'energy:0.5,fun:0.5' },
           queue: initialTracks,
           queueIndex: 0,
-          currentTrack: initialTracks[0] ?? null,
+          currentTrack: firstTrack,
           progress: 0,
-          seekTarget: null,
+          seekTarget: isSameTrack ? 0 : null,
           isPlaying: true,
-        }),
+        });
+      },
 
       startArtistWave: (artist, initialTracks) => {
         let resolvedArtist = { ...artist };
@@ -439,6 +445,8 @@ export const usePlayerStore = create<PlayerState>()(
           }
         }
 
+        const firstTrack = initialTracks[0] ?? null;
+        const isSameTrack = firstTrack !== null && get().currentTrack?.id === firstTrack.id;
         set({
           isWaveMode: true,
           waveType: 'artist',
@@ -449,9 +457,9 @@ export const usePlayerStore = create<PlayerState>()(
           waveOptions: null,
           queue: initialTracks,
           queueIndex: 0,
-          currentTrack: initialTracks[0] ?? null,
+          currentTrack: firstTrack,
           progress: 0,
-          seekTarget: null,
+          seekTarget: isSameTrack ? 0 : null,
           isPlaying: true,
         });
       },
@@ -470,6 +478,8 @@ export const usePlayerStore = create<PlayerState>()(
           }
         }
 
+        const firstTrack = initialTracks[0] ?? null;
+        const isSameTrack = firstTrack !== null && get().currentTrack?.id === firstTrack.id;
         set({
           isWaveMode: true,
           waveType: 'track',
@@ -480,9 +490,9 @@ export const usePlayerStore = create<PlayerState>()(
           waveOptions: null,
           queue: initialTracks,
           queueIndex: 0,
-          currentTrack: initialTracks[0] ?? null,
+          currentTrack: firstTrack,
           progress: 0,
-          seekTarget: null,
+          seekTarget: isSameTrack ? 0 : null,
           isPlaying: true,
         });
       },
@@ -794,6 +804,8 @@ export const usePlayerStore = create<PlayerState>()(
           isHiFi: info.quality === 'Flac',
         }),
 
+      setIsStreamLoading: (loading) => set({ isStreamLoading: loading }),
+
       clearPlayer: () =>
         set({
           currentTrack: null,
@@ -801,6 +813,7 @@ export const usePlayerStore = create<PlayerState>()(
           queue: [],
           queueIndex: -1,
           isPlaying: false,
+          isStreamLoading: false,
           progress: 0,
           duration: 0,
           isWaveMode: false,
@@ -863,6 +876,7 @@ export const usePlayerStore = create<PlayerState>()(
       onRehydrateStorage: () => (state) => {
         if (state) {
           state.isPlaying = false;
+          state.isStreamLoading = false;
           state.seekTarget = null;
         }
       },

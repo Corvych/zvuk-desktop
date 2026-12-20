@@ -1,4 +1,5 @@
 mod api_client;
+mod audio_engine;
 mod audio_session;
 mod commands;
 mod discord_rpc;
@@ -20,6 +21,23 @@ pub use commands::settings::apply_cache_browser_args;
 
 static PENDING_TASKBAR_ACTION: Mutex<Option<String>> = Mutex::new(None);
 static TASKBAR_LISTENER_READY: AtomicBool = AtomicBool::new(false);
+static PENDING_DEEP_LINK: Mutex<Option<String>> = Mutex::new(None);
+static DEEP_LINK_LISTENER_READY: AtomicBool = AtomicBool::new(false);
+
+fn parse_deep_link_from_args<I: IntoIterator<Item = S>, S: AsRef<str>>(args: I) -> Option<String> {
+    for arg in args {
+        let trimmed = arg.as_ref().trim().trim_matches('"');
+        if trimmed.starts_with("zvuk://")
+            || trimmed.starts_with("sberzvuk://")
+            || trimmed.starts_with("zvuk-desktop://")
+            || trimmed.starts_with("zvukapp://")
+            || (trimmed.starts_with("http") && (trimmed.contains("zvuk.com/") || trimmed.contains("onelink.me/")))
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
 
 #[tauri::command]
 fn get_cli_args() -> Vec<String> {
@@ -32,6 +50,12 @@ fn take_pending_taskbar_action() -> Option<String> {
     PENDING_TASKBAR_ACTION.lock().unwrap().take()
 }
 
+#[tauri::command]
+fn take_pending_deep_link() -> Option<String> {
+    DEEP_LINK_LISTENER_READY.store(true, Ordering::SeqCst);
+    PENDING_DEEP_LINK.lock().unwrap().take()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     commands::settings::apply_cache_browser_args();
@@ -42,6 +66,12 @@ pub fn run() {
         if let Some(action) = taskbar::parse_taskbar_action_from_args(std::env::args()) {
             *PENDING_TASKBAR_ACTION.lock().unwrap() = Some(action.to_string());
         }
+    }
+
+    // Check cold-start arguments for deep links
+    if let Some(link) = parse_deep_link_from_args(std::env::args()) {
+        log::info!("Detected cold-start deep link in args: {}", link);
+        *PENDING_DEEP_LINK.lock().unwrap() = Some(link);
     }
 
     env_logger::init();
@@ -60,6 +90,16 @@ pub fn run() {
                     let _ = app.emit("taskbar-action", action);
                 } else {
                     *PENDING_TASKBAR_ACTION.lock().unwrap() = Some(action.to_string());
+                }
+                return;
+            }
+            let argv_clone = argv.clone();
+            if let Some(link) = parse_deep_link_from_args(&argv_clone) {
+                log::info!("Single instance detected deep link: {}", link);
+                if DEEP_LINK_LISTENER_READY.load(Ordering::SeqCst) {
+                    let _ = app.emit("deep-link-received", vec![link]);
+                } else {
+                    *PENDING_DEEP_LINK.lock().unwrap() = Some(link);
                 }
                 return;
             }
@@ -137,6 +177,7 @@ pub fn run() {
                 }
             }
             commands::auth::start_global_auth_listener(app.handle().clone());
+            app.state::<AppState>().audio_engine.set_app_handle(app.handle().clone());
             app.manage(std::sync::Arc::new(sbercast::SberCastManager::new(app.handle().clone())));
             #[cfg(windows)]
             audio_session::windows_audio::set_audio_session_name_async("Zvuk Desktop");
@@ -145,11 +186,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_cli_args,
             take_pending_taskbar_action,
+            take_pending_deep_link,
             // Window controls
             commands::window::window_minimize,
             commands::window::window_toggle_maximize,
             commands::window::window_close,
             commands::window::window_start_dragging,
+            commands::window::window_set_title,
             commands::window::update_taskbar_playback,
             // Auth & Sber ID
             commands::auth::login_with_token,
@@ -158,6 +201,7 @@ pub fn run() {
             commands::auth::close_sberid_window,
             commands::auth::check_auth_status,
             commands::auth::get_subscription,
+            commands::auth::get_user_statistics,
             commands::auth::logout,
             commands::auth::reset_sber_id_session,
             // Tracks & Artists
@@ -213,6 +257,7 @@ pub fn run() {
             commands::recommendations::tune_flow,
             commands::recommendations::get_music_recommendations,
             commands::recommendations::get_listening_history,
+            commands::recommendations::get_listening_recent,
             // Settings
             commands::settings::get_cache_limit_mb,
             commands::settings::set_cache_limit_mb,
@@ -223,6 +268,15 @@ pub fn run() {
             commands::discord::get_discord_status,
             // Updater
             commands::updater::download_and_install_update,
+            // Native Audio Engine (Experimental + DSEE HX)
+            commands::audio::native_audio_play,
+            commands::audio::native_audio_pause,
+            commands::audio::native_audio_resume,
+            commands::audio::native_audio_stop,
+            commands::audio::native_audio_seek,
+            commands::audio::native_audio_set_volume,
+            commands::audio::native_audio_set_dsee,
+            commands::audio::native_audio_get_dsee,
             // SberCast
             commands::sbercast::sbercast_discover_devices,
             commands::sbercast::sbercast_add_manual_device,

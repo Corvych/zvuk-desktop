@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::models::{AuthSession, Subscription, UserProfile};
+use crate::models::{AuthSession, Subscription, UserProfile, UserStatisticsResponse};
 use crate::state::AppState;
 use crate::token_manager;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -597,4 +597,12 @@ pub async fn get_subscription(
     state: State<'_, AppState>,
 ) -> Result<Option<Subscription>, AppError> {
     state.api_client.get_subscription().await
+}
+
+/// Get the current user's personal listening statistics.
+#[tauri::command]
+pub async fn get_user_statistics(
+    state: State<'_, AppState>,
+) -> Result<Option<UserStatisticsResponse>, AppError> {
+    state.api_client.get_personal_statistics(None).await
 }

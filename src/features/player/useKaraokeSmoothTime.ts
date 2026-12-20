@@ -3,6 +3,7 @@ import { useWindowFreezeStore, getIsWindowFrozen } from '../../lib/windowFreezeS
 import { getOrCreateAudio } from './audioService';
 import { useSberCastStore } from '../sbercast/sbercastStore';
 import { usePlayerStore } from './playerStore';
+import { useNativeAudioSettingsStore } from '../settings/nativeAudioSettingsStore';
 
 interface UseKaraokeSmoothTimeProps {
   isActive: boolean;
@@ -12,8 +13,8 @@ interface UseKaraokeSmoothTimeProps {
 
 /**
  * Hook providing a high-precision, monotonic 60fps clock for synced lyrics and word-by-word karaoke.
- * Seamlessly handles both local HTMLAudio playback and SberCast remote speaker playback
- * with gentle clock drift correction and zero backward jitter.
+ * Seamlessly handles local HTMLAudio playback, Rust native audio engine, and SberCast remote speaker
+ * playback with gentle clock drift correction and zero backward jitter.
  */
 export function useKaraokeSmoothTime({
   isActive,
@@ -23,27 +24,35 @@ export function useKaraokeSmoothTime({
   const [smoothTime, setSmoothTime] = useState(progress);
   const smoothTimeRef = useRef(progress);
   const lastPerfRef = useRef(performance.now());
+  const lastProgressValRef = useRef(progress);
+  const lastProgressPerfRef = useRef(performance.now());
 
   // Manual seek setter (e.g. when user clicks a specific lyric line)
   const setManualTime = (targetTime: number) => {
     smoothTimeRef.current = targetTime;
+    lastProgressValRef.current = targetTime;
     setSmoothTime(targetTime);
-    lastPerfRef.current = performance.now();
+    const now = performance.now();
+    lastPerfRef.current = now;
+    lastProgressPerfRef.current = now;
   };
 
-  // Sync immediately when progress jumps significantly (e.g. seekbar drag, track switch)
+  // Track latest progress timestamp and snap immediately on pause, inactive, track switch, or large seek
   useEffect(() => {
+    lastProgressValRef.current = progress;
+    lastProgressPerfRef.current = performance.now();
+
     const diff = progress - smoothTimeRef.current;
-    if (progress === 0 || diff > 3.0 || diff < -4.0) {
+    if (!isActive || !isPlaying || progress === 0 || diff > 1.5 || diff < -1.5) {
       smoothTimeRef.current = progress;
       setSmoothTime(progress);
     }
-  }, [progress]);
+  }, [progress, isActive, isPlaying]);
 
   useEffect(() => {
     if (!isActive || !isPlaying) {
-      smoothTimeRef.current = progress;
-      setSmoothTime(progress);
+      smoothTimeRef.current = lastProgressValRef.current;
+      setSmoothTime(lastProgressValRef.current);
       return;
     }
 
@@ -96,6 +105,33 @@ export function useKaraokeSmoothTime({
           smoothTimeRef.current = speakerTrack.position;
           setSmoothTime(speakerTrack.position);
         }
+      } else if (useNativeAudioSettingsStore.getState().useNativeAudio) {
+        // --- Rust Native Audio Smooth Clock ---
+        // Backend emits native-audio-state every ~100ms; interpolate smoothly at 60fps in between.
+        const dt = Math.min(0.1, Math.max(0, (now - lastPerfRef.current) / 1000));
+        lastPerfRef.current = now;
+
+        const basePos = lastProgressValRef.current;
+        if (basePos > 0) {
+          const duration = usePlayerStore.getState().duration || Infinity;
+          const current = smoothTimeRef.current;
+          const elapsedSinceProgress = Math.min(0.25, Math.max(0, (now - lastProgressPerfRef.current) / 1000));
+          const expectedPos = basePos + elapsedSinceProgress;
+
+          let nextTime = current + dt;
+          if (expectedPos > current + 1.5 || expectedPos < current - 1.5) {
+            nextTime = expectedPos;
+          } else if (expectedPos > current) {
+            nextTime += (expectedPos - current) * 0.15;
+          } else if (current - expectedPos > 0.25) {
+            // Engine stalled/buffering: hold position instead of drifting ahead
+            nextTime = current;
+          }
+
+          nextTime = Math.min(duration, Math.max(current, nextTime));
+          smoothTimeRef.current = nextTime;
+          setSmoothTime(nextTime);
+        }
       } else {
         // --- Local HTMLAudio Smooth Clock ---
         const audio = getOrCreateAudio();
@@ -124,7 +160,7 @@ export function useKaraokeSmoothTime({
       unsub();
       cancelAnimationFrame(animId);
     };
-  }, [isActive, isPlaying, progress]);
+  }, [isActive, isPlaying]);
 
   return [smoothTime, setManualTime];
 }

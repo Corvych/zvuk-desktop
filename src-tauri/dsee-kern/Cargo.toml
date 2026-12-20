@@ -1,0 +1,10 @@
+[package]
+name = "dsee-kern"
+version = "0.1.0"
+edition = "2021"
+description = "DSEE HX DSP kernel — streaming Rust API over C core"
+license = "MIT"
+
+[build-dependencies]
+cc = "1"
+walkdir = "2"

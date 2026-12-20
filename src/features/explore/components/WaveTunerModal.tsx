@@ -28,9 +28,10 @@ export function WaveTunerModal({ isOpen, onClose, onApply, initialState }: WaveT
   const [popularity, setPopularity] = useState<'popular' | 'rare' | null>(initialState?.popularity ?? null);
   const [language, setLanguage] = useState<'russian' | 'foreign' | 'instrumental' | null>(initialState?.language ?? null);
 
-  // Synchronize when opening with an existing saved state
+  // Synchronize only when opening the modal (avoid resetting mid-drag on parent re-renders)
+  const wasOpenRef = useRef(false);
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && !wasOpenRef.current) {
       if (initialState) {
         setPad(initialState.pad ?? { x: 0, y: 0 });
         setDiscovery(initialState.discovery ?? null);
@@ -43,6 +44,7 @@ export function WaveTunerModal({ isOpen, onClose, onApply, initialState }: WaveT
         setLanguage(null);
       }
     }
+    wasOpenRef.current = isOpen;
   }, [isOpen, initialState]);
 
   const padRef = useRef<HTMLDivElement>(null);
@@ -72,7 +74,7 @@ export function WaveTunerModal({ isOpen, onClose, onApply, initialState }: WaveT
 
   // Handle pointer coordinate calculation clamped strictly to the dots grid boundary
   const updateCoordFromPointer = useCallback((clientX: number, clientY: number) => {
-    if (!padRef.current) return;
+    if (!padRef.current) return null;
     const rect = padRef.current.getBoundingClientRect();
 
     // Bounds corresponding to the 7x7 dots grid (18% to 82%)
@@ -88,10 +90,12 @@ export function WaveTunerModal({ isOpen, onClose, onApply, initialState }: WaveT
     const normX = ((clampedX - minX) / (maxX - minX)) * 2 - 1;
     const normY = 1 - ((clampedY - minY) / (maxY - minY)) * 2; // inverted: top is +1, bottom is -1
 
-    setPad({
+    const nextPad = {
       x: parseFloat(normX.toFixed(3)),
       y: parseFloat(normY.toFixed(3)),
-    });
+    };
+    setPad(nextPad);
+    return nextPad;
   }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -106,14 +110,16 @@ export function WaveTunerModal({ isOpen, onClose, onApply, initialState }: WaveT
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging) return;
     setIsDragging(false);
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // ignore if pointer capture was already lost
     }
+    const nextPad = updateCoordFromPointer(e.clientX, e.clientY) ?? pad;
     if (onApply) {
-      onApply({ pad, discovery, popularity, language });
+      onApply({ pad: nextPad, discovery, popularity, language });
     }
   };
 

@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod auth;
 pub mod tracks;
 pub mod search;

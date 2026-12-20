@@ -25,25 +25,37 @@ import { usePlaylistModalStore } from '../../playlists/playlistModalStore';
 import { getCoverUrl } from '../../../api';
 import { FluidBackdropVisualizer, type BackdropMode } from './FluidBackdropVisualizer';
 import { getAudioQualityDetails } from '../../../lib/audioQuality';
+import { useNativeAudioSettingsStore } from '../../settings/nativeAudioSettingsStore';
 import { CrystalIcon } from '../../../components/CrystalIcon';
+import { DseeQualityToggle } from './DseeQualityToggle';
 import { useSberCastStore } from '../../sbercast/sbercastStore';
 import { SberCastButton } from '../../sbercast/components/SberCastButton';
 import { parseLyrics } from '../lyricsParser';
-import { InstrumentalBreakIndicator } from './InstrumentalBreakIndicator';
+import { lyricLinesToTTML } from '../ttmlConverter';
+import { AmLyricsView } from './AmLyricsView';
 import {
   useFullscreenSettingsStore,
   detectScreenResolution,
   SCALE_OPTIONS,
 } from '../fullscreenSettingsStore';
+import '../../../lib/liquidglass/components.js';
 
 // ─── Dashed Tick Ruler Progress Bar ──────────────────────────────────────────
 interface AudioRulerTrackProps {
   progress: number;
   duration: number;
+  isLoading?: boolean;
+  isDseeLoading?: boolean;
   onSeek: (seconds: number) => void;
 }
 
-const AudioRulerTrack: React.FC<AudioRulerTrackProps> = ({ progress, duration, onSeek }) => {
+const AudioRulerTrack: React.FC<AudioRulerTrackProps> = ({
+  progress,
+  duration,
+  isLoading = false,
+  isDseeLoading = false,
+  onSeek,
+}) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [dragTime, setDragTime] = useState<number | null>(null);
@@ -89,7 +101,13 @@ const AudioRulerTrack: React.FC<AudioRulerTrackProps> = ({ progress, duration, o
     <div className="fullscreen-ruler">
       <div
         ref={containerRef}
-        className="fullscreen-ruler__track-area"
+        className={`fullscreen-ruler__track-area${
+          isLoading
+            ? isDseeLoading
+              ? ' fullscreen-ruler__track-area--loading fullscreen-ruler__track-area--loading-dsee'
+              : ' fullscreen-ruler__track-area--loading'
+            : ''
+        }`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
@@ -120,6 +138,7 @@ export function FullscreenPlayer() {
   const {
     currentTrack,
     isPlaying,
+    isStreamLoading,
     progress,
     duration,
     volume,
@@ -147,7 +166,12 @@ export function FullscreenPlayer() {
     startTrackRadio,
   } = usePlayerStore();
 
-  const audioDetails = useMemo(() => getAudioQualityDetails(streamInfo, quality), [streamInfo, quality]);
+  const liveDseeInfo = useNativeAudioSettingsStore((s) => (s.useNativeAudio ? s.liveDseeInfo : null));
+  const isDseeLoading = isPlaying && Boolean(liveDseeInfo?.dseeProcessing);
+  const audioDetails = useMemo(
+    () => getAudioQualityDetails(streamInfo, quality, liveDseeInfo),
+    [streamInfo, quality, liveDseeInfo]
+  );
 
   const isLiked = useFavouritesStore((s) => s.isLiked(currentTrack?.id));
   const toggleLikeTrack = useFavouritesStore((s) => s.toggleLikeTrack);
@@ -184,12 +208,6 @@ export function FullscreenPlayer() {
   const [preferredSource, setPreferredSource] = useState<'zvuk' | 'betterlyrics' | 'netease' | 'lrclib' | null>(null);
   const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
   const sourceMenuRef = useRef<HTMLDivElement>(null);
-
-  const lyricsContainerRef = useRef<HTMLDivElement>(null);
-  const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const isUserScrollingRef = useRef(false);
-  const userScrollTimeoutRef = useRef<number | null>(null);
-  const [showSyncButton, setShowSyncButton] = useState(false);
 
   // Sub-second precision for ultra-smooth 60fps karaoke line progress
   const [smoothTime, setSmoothTime] = useKaraokeSmoothTime({
@@ -341,6 +359,13 @@ export function FullscreenPlayer() {
   };
 
   const volumeControlRef = useVolumeWheel(isFullscreenPlayerOpen);
+  const navbarRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!isFullscreenPlayerOpen) return;
+    const idx = fullscreenTab === 'track' ? 0 : fullscreenTab === 'lyrics' ? 1 : 2;
+    (navbarRef.current as (HTMLElement & { setCurrent?: (i: number) => void }) | null)?.setCurrent?.(idx);
+  }, [fullscreenTab, isFullscreenPlayerOpen]);
 
   // Close more menu, visualizer menu & scale menu when clicking outside
   useEffect(() => {
@@ -455,142 +480,19 @@ export function FullscreenPlayer() {
     return { text: 'Нет текста', class: 'empty' };
   };
 
-  // Parse lyrics
-  const parsedLyrics = useMemo(() => {
-    if (!lyricsInfo?.lyrics) return [];
-    return parseLyrics(lyricsInfo.lyrics, !!lyricsInfo.is_synced);
-  }, [lyricsInfo]);
+  // Convert resolved lyrics to TTML for am-lyrics engine (BetterLyrics is already TTML)
+  const lyricsTtml = useMemo(() => {
+    if (!lyricsInfo?.lyrics) return undefined;
+    if (lyricsInfo.format === 'ttml') {
+      return lyricsInfo.lyrics;
+    }
+    const parsed = parseLyrics(lyricsInfo.lyrics, !!lyricsInfo.is_synced);
+    if (parsed.length === 0) return undefined;
+    return lyricLinesToTTML(parsed, !!lyricsInfo.is_synced, currentTrack?.duration);
+  }, [lyricsInfo, currentTrack?.duration]);
 
   // Effective smooth time with user timing offset applied
   const effectiveSmoothTime = Math.max(0, smoothTime + timingOffset);
-
-  // Find active synced lyric index using effectiveSmoothTime
-  const activeLyricIndex = useMemo(() => {
-    if (!lyricsInfo?.is_synced || parsedLyrics.length === 0) return -1;
-    let activeIdx = -1;
-    for (let i = 0; i < parsedLyrics.length; i++) {
-      const lineTime = parsedLyrics[i].time;
-      if (lineTime !== undefined && lineTime <= effectiveSmoothTime) {
-        activeIdx = i;
-      } else if (lineTime !== undefined && lineTime > effectiveSmoothTime) {
-        break;
-      }
-    }
-    return activeIdx;
-  }, [lyricsInfo?.is_synced, parsedLyrics, effectiveSmoothTime]);
-
-  const [syncButtonDirection, setSyncButtonDirection] = useState<'up' | 'down'>('up');
-
-  // Helper to center any specific line by index
-  const centerLine = useCallback((index: number, smooth = true) => {
-    const container = lyricsContainerRef.current;
-    if (!container || index < 0) return;
-    const el = lineRefs.current[index];
-    if (!el) return;
-
-    const containerHeight = container.clientHeight;
-    const elTop = el.offsetTop;
-    const elHeight = el.clientHeight;
-    const targetScroll = elTop - containerHeight / 2 + elHeight / 2;
-
-    container.scrollTo({
-      top: Math.max(0, targetScroll),
-      behavior: smooth ? 'smooth' : 'auto',
-    });
-  }, []);
-
-  // Center currently active line
-  const scrollToActiveLine = useCallback((smooth = true) => {
-    if (activeLyricIndex >= 0) {
-      centerLine(activeLyricIndex, smooth);
-      setShowSyncButton(false);
-    }
-  }, [activeLyricIndex, centerLine]);
-
-  // Check whether active line is currently in the visible area of the scroll container
-  const checkActiveLineVisibility = useCallback(() => {
-    const container = lyricsContainerRef.current;
-    if (!container || activeLyricIndex < 0) {
-      setShowSyncButton(false);
-      return;
-    }
-    const activeEl = lineRefs.current[activeLyricIndex];
-    if (!activeEl) {
-      setShowSyncButton(false);
-      return;
-    }
-
-    const containerHeight = container.clientHeight;
-    const scrollTop = container.scrollTop;
-    const elTop = activeEl.offsetTop - scrollTop;
-    const elBottom = elTop + activeEl.clientHeight;
-
-    // Viewport threshold with safe margin for top/bottom fade gradient masks
-    const topSafe = containerHeight * 0.15;
-    const bottomSafe = containerHeight * 0.85;
-
-    if (elBottom < topSafe) {
-      // Active line is scrolled away above
-      setShowSyncButton(true);
-      setSyncButtonDirection('up');
-    } else if (elTop > bottomSafe) {
-      // Active line is scrolled away below
-      setShowSyncButton(true);
-      setSyncButtonDirection('down');
-    } else {
-      // Active line is in view, hide the return button
-      setShowSyncButton(false);
-    }
-  }, [activeLyricIndex]);
-
-  // Handle user manual scroll: pause auto-scroll completely so user can freely read lyrics
-  const handleScroll = useCallback(() => {
-    isUserScrollingRef.current = true;
-    checkActiveLineVisibility();
-
-    if (userScrollTimeoutRef.current) {
-      window.clearTimeout(userScrollTimeoutRef.current);
-    }
-    // Generous idle timer: only resume auto-scroll if user stopped scrolling AND is already looking at active line
-    userScrollTimeoutRef.current = window.setTimeout(() => {
-      const container = lyricsContainerRef.current;
-      if (container && activeLyricIndex >= 0) {
-        const activeEl = lineRefs.current[activeLyricIndex];
-        if (activeEl) {
-          const elTop = activeEl.offsetTop - container.scrollTop;
-          const elBottom = elTop + activeEl.clientHeight;
-          // Only release manual scroll if active line is centered/in view
-          if (elBottom >= container.clientHeight * 0.25 && elTop <= container.clientHeight * 0.75) {
-            isUserScrollingRef.current = false;
-          }
-        }
-      }
-    }, 12000);
-  }, [activeLyricIndex, checkActiveLineVisibility]);
-
-  // Auto-scroll on active lyric line change (only when user is not manually scrolling)
-  useEffect(() => {
-    if (fullscreenTab === 'lyrics' && activeLyricIndex >= 0) {
-      if (!isUserScrollingRef.current) {
-        scrollToActiveLine(true);
-      } else {
-        // While user is manually browsing, only update return button visibility
-        checkActiveLineVisibility();
-      }
-    }
-  }, [activeLyricIndex, fullscreenTab, scrollToActiveLine, checkActiveLineVisibility]);
-
-  // Immediate centering when opening lyrics tab
-  useEffect(() => {
-    if (fullscreenTab === 'lyrics' && activeLyricIndex >= 0) {
-      isUserScrollingRef.current = false;
-      setShowSyncButton(false);
-      const timer = window.setTimeout(() => {
-        centerLine(activeLyricIndex, false);
-      }, 60);
-      return () => window.clearTimeout(timer);
-    }
-  }, [fullscreenTab, activeLyricIndex, centerLine]);
 
   // Keyboard controls (Escape to close submenus or exit fullscreen player)
   useEffect(() => {
@@ -674,6 +576,7 @@ export function FullscreenPlayer() {
 
   return (
     <div
+      data-audio-reactive=""
       className={`fullscreen-overlay ${isZenMode ? 'fullscreen-overlay--zen' : ''}`}
       data-scale={scale === 'auto' ? 'auto' : 'custom'}
       style={
@@ -704,34 +607,34 @@ export function FullscreenPlayer() {
           style={{ width: 'calc(88px * var(--fs-scale))' }}
         />
 
-        {/* Bracketed Tabs: [ ОБЛОЖКА / СЛОВА / ОЧЕРЕДЬ ] */}
-        <nav className="fullscreen-tabs" aria-label="Режимы полноэкранного плеера">
-          <span className="fullscreen-tabs__bracket">[</span>
+        {/* Liquid Glass Navbar: ОБЛОЖКА / СЛОВА / ОЧЕРЕДЬ */}
+        <lg-navbar
+          ref={navbarRef}
+          className="fullscreen-lg-navbar"
+          aria-label="Режимы полноэкранного плеера"
+        >
           <button
             type="button"
-            className={`fullscreen-tabs__btn ${fullscreenTab === 'track' ? 'fullscreen-tabs__btn--active' : ''}`}
+            aria-current={fullscreenTab === 'track' ? 'page' : undefined}
             onClick={() => setFullscreenTab('track')}
           >
             ОБЛОЖКА
           </button>
-          <span className="fullscreen-tabs__sep">/</span>
           <button
             type="button"
-            className={`fullscreen-tabs__btn ${fullscreenTab === 'lyrics' ? 'fullscreen-tabs__btn--active' : ''}`}
+            aria-current={fullscreenTab === 'lyrics' ? 'page' : undefined}
             onClick={() => setFullscreenTab('lyrics')}
           >
             СЛОВА
           </button>
-          <span className="fullscreen-tabs__sep">/</span>
           <button
             type="button"
-            className={`fullscreen-tabs__btn ${fullscreenTab === 'queue' ? 'fullscreen-tabs__btn--active' : ''}`}
+            aria-current={fullscreenTab === 'queue' ? 'page' : undefined}
             onClick={() => setFullscreenTab('queue')}
           >
             ОЧЕРЕДЬ
           </button>
-          <span className="fullscreen-tabs__bracket">]</span>
-        </nav>
+        </lg-navbar>
 
         {/* Right Actions: SberCast & Close */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 'calc(8px * var(--fs-scale))' }}>
@@ -921,9 +824,21 @@ export function FullscreenPlayer() {
                 title={`Качество звука: ${audioDetails.fullSummary}`}
               >
                 <span className="fullscreen-player-card__quality-meta">
-                  {audioDetails.codec} • {audioDetails.codec === "FLAC"
+                  {audioDetails.codec} • {audioDetails.codec === "FLAC" || audioDetails.dseeActive
                     ? `${audioDetails.bitDepthText} / ${audioDetails.sampleRateText} • ${audioDetails.bitrateText}`
                     : `${audioDetails.bitrateText} • ${audioDetails.sampleRateText}`}
+                  {(audioDetails.dseeActive || isDseeLoading) && (
+                    <span
+                      className={`dsee-badge dsee-badge--fs${isDseeLoading ? ' dsee-badge--loading' : ''}`}
+                      title={
+                        isDseeLoading
+                          ? 'Улучшение звука Sony DSEE HX...'
+                          : audioDetails.dseeSummary || 'Sony DSEE HX'
+                      }
+                    >
+                      DSEE HX
+                    </span>
+                  )}
                 </span>
               </div>
             )}
@@ -933,6 +848,8 @@ export function FullscreenPlayer() {
           <AudioRulerTrack
             progress={progress}
             duration={duration}
+            isLoading={isStreamLoading || isDseeLoading}
+            isDseeLoading={isDseeLoading}
             onSeek={seekTo}
           />
 
@@ -1127,9 +1044,10 @@ export function FullscreenPlayer() {
                             <span>{audioDetails.channelsText}</span>
                           </div>
                           <div className="fullscreen-dropdown-menu__meta">
-                            {audioDetails.codec === 'FLAC'
+                            {audioDetails.codec === 'FLAC' || audioDetails.dseeActive
                               ? `${audioDetails.bitDepthText} • ${audioDetails.sampleRateText} • ${audioDetails.bitrateText}`
                               : `${audioDetails.bitrateText} • ${audioDetails.sampleRateText}`}
+                            {audioDetails.dseeSummary && ` • ${audioDetails.dseeSummary}`}
                           </div>
                         </div>
                         <div className="fullscreen-dropdown-menu__divider" />
@@ -1163,6 +1081,8 @@ export function FullscreenPlayer() {
                         >
                           SQ • MP3 128 кбит/с
                         </button>
+                        <div className="fullscreen-dropdown-menu__divider" />
+                        <DseeQualityToggle variant="fullscreen" />
                       </div>
                     )}
                   </div>
@@ -1329,11 +1249,7 @@ export function FullscreenPlayer() {
             </div>
 
             {/* Scrolling Lyrics Pane */}
-            <div
-              className="fullscreen-lyrics-pane"
-              ref={lyricsContainerRef}
-              onScroll={handleScroll}
-            >
+            <div className="fullscreen-lyrics-pane fullscreen-lyrics-pane--am">
               {/* Audio-reactive ambient aura behind singing focus area */}
               <div className="fullscreen-lyrics-pane__ambient" aria-hidden="true" />
 
@@ -1342,154 +1258,33 @@ export function FullscreenPlayer() {
                   <div className="spinner" />
                   <span>Загрузка текста...</span>
                 </div>
-              ) : parsedLyrics.length > 0 ? (
-                <>
-                  <div className="fullscreen-lyrics-pane__lines">
-                    {parsedLyrics.map((line, idx) => {
-                      const isActive = idx === activeLyricIndex;
-                      const isPast = activeLyricIndex >= 0 && idx < activeLyricIndex;
-                      const isFuture = activeLyricIndex >= 0 && idx > activeLyricIndex;
-                      const isSynced = line.time !== undefined;
-                      const isLinePast = line.isInstrumental
-                        ? effectiveSmoothTime >= (line.endTime ?? (line.time ?? 0) + 4)
-                        : isPast;
-
-                      // Distance-based blur & focus depth (Apple Music style)
-                      const distance = activeLyricIndex >= 0 ? Math.abs(idx - activeLyricIndex) : 0;
-                      const blurAmount = isActive ? 0 : Math.min(2.2, distance * 0.4);
-                      const opacityAmount = isActive
-                        ? 1
-                        : isPast
-                          ? Math.max(0.35, 0.75 - distance * 0.08)
-                          : Math.max(0.18, 0.5 - distance * 0.08);
-
-                      return (
-                        <div
-                          key={idx}
-                          ref={(el) => {
-                            lineRefs.current[idx] = el;
-                          }}
-                          className={`fullscreen-lyric-line ${isActive
-                            ? 'fullscreen-lyric-line--active'
-                            : isPast
-                              ? 'fullscreen-lyric-line--past'
-                              : isFuture
-                                ? 'fullscreen-lyric-line--future'
-                                : ''
-                            } ${isSynced ? 'fullscreen-lyric-line--clickable' : ''} ${
-                              line.isInstrumental ? 'fullscreen-lyric-line--instrumental' : ''
-                            } ${
-                              line.isInstrumental && isLinePast ? 'fullscreen-lyric-line--instrumental-collapsed' : ''
-                            }`}
-                          style={{
-                            filter: isSynced && !line.isInstrumental ? `blur(${blurAmount}px)` : 'none',
-                            opacity: line.isInstrumental ? (isActive ? 1 : isLinePast ? 0 : 0.6) : isSynced ? opacityAmount : 0.85,
-                          } as React.CSSProperties}
-                          onClick={() => {
-                            if (line.time !== undefined) {
-                              const targetAudioTime = Math.max(0, line.time - timingOffset);
-                              seekTo(targetAudioTime);
-                              setSmoothTime(targetAudioTime);
-                              isUserScrollingRef.current = false;
-                              setShowSyncButton(false);
-                              centerLine(idx, true);
-                            }
-                          }}
-                        >
-                          {line.isInstrumental ? (
-                            <InstrumentalBreakIndicator
-                              time={line.time ?? 0}
-                              endTime={line.endTime ?? (line.time ?? 0) + 4}
-                              currentTime={effectiveSmoothTime}
-                              isActive={isActive}
-                              size="large"
-                            />
-                          ) : line.hasEnhancedTimings && line.words.length > 0 ? (
-                            <span className="fullscreen-lyric-line__words">
-                              {line.words.map((word, wIdx) => {
-                                let isWordPast = false;
-                                let isWordActive = false;
-                                let wordFill = 0;
-
-                                if (isPast) {
-                                  isWordPast = true;
-                                } else if (isFuture) {
-                                  isWordPast = false;
-                                  isWordActive = false;
-                                } else {
-                                  isWordPast = effectiveSmoothTime >= word.endTime;
-                                  isWordActive =
-                                    effectiveSmoothTime >= word.time && effectiveSmoothTime < word.endTime;
-                                  if (isWordActive) {
-                                    const wordDuration = Math.max(0.06, word.endTime - word.time);
-                                    wordFill = Math.min(
-                                      100,
-                                      Math.max(
-                                        0,
-                                        ((effectiveSmoothTime - word.time) / wordDuration) * 100
-                                      )
-                                    );
-                                  }
-                                }
-
-                                return (
-                                  <span
-                                    key={wIdx}
-                                    className={`fullscreen-lyric-word ${isWordActive
-                                      ? 'fullscreen-lyric-word--active'
-                                      : isWordPast
-                                        ? 'fullscreen-lyric-word--past'
-                                        : 'fullscreen-lyric-word--future'
-                                      } ${!word.hasSpaceAfter ? 'fullscreen-lyric-word--no-space' : ''}`}
-                                    style={
-                                      isWordActive
-                                        ? ({ '--word-fill': `${wordFill.toFixed(1)}%` } as React.CSSProperties)
-                                        : undefined
-                                    }
-                                  >
-                                    <span className="fullscreen-lyric-word__inner">{word.text}</span>
-                                  </span>
-                                );
-                              })}
-                            </span>
-                          ) : (
-                            <span className="fullscreen-lyric-line__text">
-                              {line.text || '\u00A0'}
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
+              ) : currentTrack ? (
+                <AmLyricsView
+                  key={`${currentTrack.id}:${lyricsInfo?.source ?? 'am-fallback'}`}
+                  className="fullscreen-am-lyrics"
+                  ttml={lyricsTtml}
+                  songTitle={currentTrack.title}
+                  songArtist={currentTrack.artist}
+                  songAlbum={currentTrack.album ?? undefined}
+                  songDurationMs={
+                    currentTrack.duration > 0
+                      ? Math.round(currentTrack.duration * 1000)
+                      : undefined
+                  }
+                  currentTimeMs={effectiveSmoothTime * 1000}
+                  paused={!isPlaying}
+                  onLineClick={(timestampMs) => {
+                    const targetAudioTime = Math.max(0, timestampMs / 1000 - timingOffset);
+                    seekTo(targetAudioTime);
+                    setSmoothTime(targetAudioTime);
+                  }}
+                />
               ) : (
                 <div className="fullscreen-lyrics-pane__empty">
                   <p>Текст песни пока недоступен для этого трека</p>
                 </div>
               )}
             </div>
-
-            {/* Floating Return to Current Line button - pinned outside the scroll container */}
-            {showSyncButton && activeLyricIndex >= 0 && (
-              <button
-                type="button"
-                className="fullscreen-lyrics-sync-btn"
-                onClick={() => {
-                  isUserScrollingRef.current = false;
-                  scrollToActiveLine(true);
-                }}
-                title="Вернуться к текущей строчке"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                  {syncButtonDirection === 'down' ? (
-                    <polyline points="6 9 12 15 18 9" />
-                  ) : (
-                    <polyline points="18 15 12 9 6 15" />
-                  )}
-                </svg>
-                <span>К текущей строчке</span>
-              </button>
-            )}
           </div>
         )}
 

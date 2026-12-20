@@ -15,9 +15,11 @@ import { fetchUnifiedLyrics, probeAllSources } from '../lyricsService';
 import { useVolumeWheel } from '../useVolumeWheel';
 import { usePlaylistModalStore } from '../../playlists/playlistModalStore';
 import { getAudioQualityDetails } from '../../../lib/audioQuality';
+import { useNativeAudioSettingsStore } from '../../settings/nativeAudioSettingsStore';
 import { CrystalIcon } from '../../../components/CrystalIcon';
 import { SberCastButton } from '../../sbercast/components/SberCastButton';
 import { useSberCastStore } from '../../sbercast/sbercastStore';
+import { DseeQualityToggle } from './DseeQualityToggle';
 
 
 const QUALITY_LIST: { id: AudioQuality; badge: string; label: string; desc: string }[] = [
@@ -31,6 +33,7 @@ export function PlayerBar() {
   const {
     currentTrack,
     isPlaying,
+    isStreamLoading,
     progress,
     duration,
     volume,
@@ -60,7 +63,12 @@ export function PlayerBar() {
   const qualityMenuRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const volumeControlRef = useVolumeWheel();
-  const audioDetails = useMemo(() => getAudioQualityDetails(streamInfo, quality), [streamInfo, quality]);
+  const liveDseeInfo = useNativeAudioSettingsStore((s) => (s.useNativeAudio ? s.liveDseeInfo : null));
+  const isDseeLoading = isPlaying && Boolean(liveDseeInfo?.dseeProcessing);
+  const audioDetails = useMemo(
+    () => getAudioQualityDetails(streamInfo, quality, liveDseeInfo),
+    [streamInfo, quality, liveDseeInfo]
+  );
 
   useEffect(() => {
     if (!showQualityMenu && !isMoreMenuOpen) return;
@@ -154,9 +162,21 @@ export function PlayerBar() {
                   title={`Качество звука: ${audioDetails.fullSummary}`}
                 >
                   <span className="player-bar__quality-meta">
-                    {audioDetails.codec === 'FLAC'
+                    {audioDetails.codec === 'FLAC' || audioDetails.dseeActive
                       ? `${audioDetails.bitDepthText} / ${audioDetails.sampleRateText} • ${audioDetails.bitrateText}`
                       : `${audioDetails.bitrateText} • ${audioDetails.sampleRateText}`}
+                    {(audioDetails.dseeActive || isDseeLoading) && (
+                      <span
+                        className={`dsee-badge${isDseeLoading ? ' dsee-badge--loading' : ''}`}
+                        title={
+                          isDseeLoading
+                            ? 'Улучшение звука Sony DSEE HX...'
+                            : audioDetails.dseeSummary || 'Sony DSEE HX'
+                        }
+                      >
+                        DSEE HX
+                      </span>
+                    )}
                   </span>
                 </div>
               )}
@@ -340,7 +360,16 @@ export function PlayerBar() {
         {/* Progress Bar */}
         <div className="progress-bar">
           <span className="progress-bar__time">{formatTime(progress)}</span>
-          <div className="progress-bar__track" onClick={handleProgressClick}>
+          <div
+            className={`progress-bar__track${
+              isDseeLoading
+                ? ' progress-bar__track--loading progress-bar__track--loading-dsee'
+                : isStreamLoading
+                  ? ' progress-bar__track--loading'
+                  : ''
+            }`}
+            onClick={handleProgressClick}
+          >
             <div className="progress-bar__fill" style={{ width: `${progressPercent}%` }} />
           </div>
           <span className="progress-bar__time">{formatTime(duration)}</span>
@@ -425,6 +454,8 @@ export function PlayerBar() {
                     );
                   })}
                 </div>
+                <div className="quality-menu__divider" />
+                <DseeQualityToggle variant="bar" />
               </div>
             )}
           </div>

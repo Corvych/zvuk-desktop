@@ -8,7 +8,7 @@ use tokio::sync::RwLock;
 
 const GRAPHQL_URL: &str = "https://zvuk.com/api/v1/graphql";
 const TINY_API_URL: &str = "https://zvuk.com/api/v2/tiny";
-const APP_USER_AGENT: &str =
+pub(crate) const APP_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
 /// Formats image source paths returned by Zvuk GraphQL into full resized CDN URLs.
@@ -1031,23 +1031,55 @@ impl ZvukApiClient {
                 .and_then(|v3| v3.get("hls"))
                 .and_then(|h| h.as_str());
 
+            let high_or_mid = stream_obj
+                .and_then(|s| s.get("high"))
+                .and_then(|h| h.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    stream_obj
+                        .and_then(|s| s.get("mid"))
+                        .and_then(|m| m.as_str())
+                        .filter(|s| !s.is_empty())
+                });
+
             let url_candidate = if q_lower == "flac" && hls_candidate.is_some() {
                 hls_candidate
             } else if q_lower == "high" || q_lower == "flac" {
-                stream_obj
-                    .and_then(|s| s.get("high"))
-                    .and_then(|h| h.as_str())
-                    .or_else(|| stream_obj.and_then(|s| s.get("mid")).and_then(|m| m.as_str()))
+                high_or_mid
             } else {
                 stream_obj
                     .and_then(|s| s.get("mid"))
                     .and_then(|m| m.as_str())
-                    .or_else(|| stream_obj.and_then(|s| s.get("high")).and_then(|h| h.as_str()))
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        stream_obj
+                            .and_then(|s| s.get("high"))
+                            .and_then(|h| h.as_str())
+                            .filter(|s| !s.is_empty())
+                    })
             };
 
             if let Some(url) = url_candidate {
-                let (codec, bitrate, sample_rate, bit_depth, channels) =
-                    self.probe_stream_metadata(url).await;
+                let mut resolved_url = url;
+                let (mut codec, mut bitrate, mut sample_rate, mut bit_depth, mut channels) =
+                    self.probe_stream_metadata(resolved_url).await;
+
+                // When HiFi HLS falls back to sliced AAC (no lossless available),
+                // prefer the direct High (or Mid) MP3 stream so DSEE HX receives MP3.
+                if q_lower == "flac"
+                    && hls_candidate == Some(url)
+                    && codec.eq_ignore_ascii_case("AAC")
+                {
+                    if let Some(fb_url) = high_or_mid {
+                        Self::stream_debug_log(&format!(
+                            "HLS stream returned AAC (no HiFi), falling back to High/Mid stream: {}",
+                            fb_url
+                        ));
+                        resolved_url = fb_url;
+                        (codec, bitrate, sample_rate, bit_depth, channels) =
+                            self.probe_stream_metadata(resolved_url).await;
+                    }
+                }
 
                 let effective_quality = if codec == "FLAC" {
                     StreamQuality::Flac
@@ -1058,7 +1090,7 @@ impl ZvukApiClient {
                 };
 
                 return Ok(StreamInfo {
-                    url: url.to_string(),
+                    url: resolved_url.to_string(),
                     quality: effective_quality,
                     codec,
                     bitrate,
@@ -3797,7 +3829,11 @@ fragment PlayerTrackData on Track {
                 let img_src = img_obj
                     .and_then(|i| i.get("src"))
                     .and_then(|s| s.as_str());
-                let image_url = img_src.map(|s| format_image_url(s, 400, 400));
+                let image_url = if typename == "FavoriteTracks" {
+                    Some("/favourites_album_cover.jpg".to_string())
+                } else {
+                    img_src.map(|s| format_image_url(s, 400, 400))
+                };
                 let palette = img_obj
                     .and_then(|i| i.get("palette"))
                     .and_then(|p| p.as_str())
@@ -3854,6 +3890,665 @@ fragment PlayerTrackData on Track {
         }
 
         Ok(result)
+    }
+
+    /// Fetch recent listening items using getListeningRecent GraphQL query ("Недавнее").
+    pub async fn get_listening_recent(
+        &self,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<Vec<RecentItem>, AppError> {
+        let query = r#"query getListeningRecent($limit: Int = 30, $offset: Int = 0, $itemType: [RecentItemType!], $isKidContent: Boolean) {
+  listeningRecentV1(
+    limit: $limit
+    offset: $offset
+    itemType: $itemType
+    isKidContent: $isKidContent
+  ) {
+    lastListeningDttm
+    mediaContent {
+      __typename
+      ... on Artist {
+        id
+        title
+        isWave
+        image {
+          src
+          palette
+        }
+        mark
+      }
+      ... on Podcast {
+        id
+        title
+        explicit
+        updatedDate
+        image {
+          src
+        }
+        mark
+        podcastAuthors: authors {
+          name
+          id
+        }
+      }
+      ... on Book {
+        id
+        title
+        explicit
+        bookAuthors {
+          rname
+          id
+        }
+        image {
+          src
+        }
+        mark
+      }
+      ... on Playlist {
+        id
+        title
+        description
+        coverV1 {
+          src
+        }
+        image {
+          picUrlBig
+          src
+        }
+        profile {
+          name
+          id
+        }
+        tracks(limit: 4) {
+          id
+          title
+          release {
+            image {
+              src
+            }
+          }
+        }
+      }
+      ... on FavoriteTracks {
+        id
+      }
+      ... on Release {
+        id
+        title
+        explicit
+        artists {
+          title
+          id
+        }
+        date
+        image {
+          src
+        }
+        type
+        mark
+      }
+      ... on RadioArtist {
+        id
+        artist {
+          id
+          title
+          image {
+            src
+            palette
+          }
+        }
+      }
+      ... on PersonalWave {
+        id
+      }
+      ... on RadioTrack {
+        id
+        track {
+          id
+          title
+          release {
+            image {
+              src
+              palette
+            }
+          }
+        }
+      }
+      ... on EditorialWave {
+        id
+        wave {
+          title
+          description
+          image {
+            src
+          }
+        }
+      }
+      ... on RadioStation {
+        id
+        name
+        isDigital
+        radioLogoBlack {
+          png
+        }
+        radioLogoColored {
+          png
+          svg
+        }
+        radioLogoWhite {
+          png
+          svg
+        }
+        metaDataUrl
+        source
+        __typename
+      }
+    }
+  }
+}"#;
+
+        let variables = serde_json::json!({
+            "limit": limit.unwrap_or(17),
+            "offset": offset.unwrap_or(0),
+            "itemType": [
+                "Artist",
+                "Book",
+                "FavoriteTracks",
+                "PersonalWave",
+                "Playlist",
+                "Podcast",
+                "RadioArtist",
+                "RadioTrack",
+                "Release",
+                "RadioStation"
+            ],
+            "isKidContent": false
+        });
+
+        let data = self
+            .graphql_op(query, variables, Some("getListeningRecent"))
+            .await?;
+
+        let mut items = Vec::new();
+        if let Some(arr) = data.get("listeningRecentV1").and_then(|v| v.as_array()) {
+            for item in arr {
+                let last_listening_dttm = item
+                    .get("lastListeningDttm")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+
+                let mc = match item.get("mediaContent") {
+                    Some(v) => v,
+                    None => continue,
+                };
+
+                let typename = mc
+                    .get("__typename")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+
+                let id = mc
+                    .get("id")
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default();
+
+                match typename {
+                    "FavoriteTracks" => {
+                        items.push(RecentItem {
+                            id: if id.is_empty() { "1".to_string() } else { id },
+                            item_type: "FavoriteTracks".to_string(),
+                            title: "Любимые треки".to_string(),
+                            subtitle: Some("Плейлист".to_string()),
+                            image_url: Some("/favourites_album_cover.jpg".to_string()),
+                            cover_urls: None,
+                            palette: None,
+                            explicit: false,
+                            last_listening_dttm,
+                            artist_id: None,
+                            artists: None,
+                            is_wave: None,
+                        });
+                    }
+                    "PersonalWave" => {
+                        items.push(RecentItem {
+                            id: if id.is_empty() { "0".to_string() } else { id },
+                            item_type: "PersonalWave".to_string(),
+                            title: "Сила Звука".to_string(),
+                            subtitle: Some("Моя волна".to_string()),
+                            image_url: None,
+                            cover_urls: None,
+                            palette: None,
+                            explicit: false,
+                            last_listening_dttm,
+                            artist_id: None,
+                            artists: None,
+                            is_wave: Some(true),
+                        });
+                    }
+                    "Playlist" => {
+                        let title = mc
+                            .get("title")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Плейлист")
+                            .to_string();
+
+                        let author_name = mc
+                            .get("profile")
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str())
+                            .map(|s| s.to_string());
+
+                        let subtitle = author_name.or_else(|| Some("Плейлист".to_string()));
+
+                        let mut image_url = mc
+                            .get("coverV1")
+                            .and_then(|c| c.get("src"))
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                mc.get("image")
+                                    .and_then(|i| i.get("src"))
+                                    .and_then(|s| s.as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .or_else(|| {
+                                mc.get("image")
+                                    .and_then(|i| i.get("picUrlBig"))
+                                    .and_then(|s| s.as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .map(|s| format_image_url(s, 400, 400));
+
+                        let mut cover_urls = None;
+                        if let Some(tracks_arr) = mc.get("tracks").and_then(|t| t.as_array()) {
+                            let urls: Vec<String> = tracks_arr
+                                .iter()
+                                .filter_map(|t| {
+                                    t.get("release")
+                                        .and_then(|r| r.get("image"))
+                                        .and_then(|i| i.get("src"))
+                                        .and_then(|s| s.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| format_image_url(s, 200, 200))
+                                })
+                                .collect();
+                            if !urls.is_empty() {
+                                if image_url.is_none() && urls.len() >= 4 {
+                                    cover_urls = Some(urls);
+                                } else if image_url.is_none() {
+                                    image_url = urls.first().cloned();
+                                } else {
+                                    cover_urls = Some(urls);
+                                }
+                            }
+                        }
+
+                        items.push(RecentItem {
+                            id,
+                            item_type: "Playlist".to_string(),
+                            title,
+                            subtitle,
+                            image_url,
+                            cover_urls,
+                            palette: None,
+                            explicit: false,
+                            last_listening_dttm,
+                            artist_id: None,
+                            artists: None,
+                            is_wave: None,
+                        });
+                    }
+                    "Release" => {
+                        let title = mc
+                            .get("title")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Альбом")
+                            .to_string();
+
+                        let explicit = mc
+                            .get("explicit")
+                            .and_then(|e| e.as_bool())
+                            .unwrap_or(false);
+
+                        let image_url = mc
+                            .get("image")
+                            .and_then(|i| i.get("src"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| format_image_url(s, 400, 400));
+
+                        let mut parsed_artists = Vec::new();
+                        if let Some(art_arr) = mc.get("artists").and_then(|a| a.as_array()) {
+                            for art in art_arr {
+                                let a_id = art.get("id").and_then(|v| match v {
+                                    Value::Number(n) => n.as_i64(),
+                                    Value::String(s) => s.parse().ok(),
+                                    _ => None,
+                                }).unwrap_or(0);
+                                let a_name = art.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                                if !a_name.is_empty() {
+                                    parsed_artists.push(TrackArtist {
+                                        id: a_id,
+                                        name: a_name,
+                                        image_url: None,
+                                        palette: None,
+                                    });
+                                }
+                            }
+                        }
+
+                        let subtitle = if !parsed_artists.is_empty() {
+                            let names: Vec<&str> = parsed_artists.iter().map(|a| a.name.as_str()).collect();
+                            Some(names.join(", "))
+                        } else {
+                            let rel_type = mc.get("type").and_then(|t| t.as_str()).unwrap_or("album");
+                            Some(match rel_type {
+                                "single" => "Сингл".to_string(),
+                                "ep" => "EP".to_string(),
+                                _ => "Альбом".to_string(),
+                            })
+                        };
+
+                        items.push(RecentItem {
+                            id,
+                            item_type: "Release".to_string(),
+                            title,
+                            subtitle,
+                            image_url,
+                            cover_urls: None,
+                            palette: None,
+                            explicit,
+                            last_listening_dttm,
+                            artist_id: parsed_artists.first().map(|a| a.id.to_string()),
+                            artists: if parsed_artists.is_empty() { None } else { Some(parsed_artists) },
+                            is_wave: None,
+                        });
+                    }
+                    "Artist" => {
+                        let title = mc
+                            .get("title")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Исполнитель")
+                            .to_string();
+
+                        let image_obj = mc.get("image");
+                        let image_url = image_obj
+                            .and_then(|i| i.get("src"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| format_image_url(s, 400, 400));
+
+                        let palette = image_obj
+                            .and_then(|i| i.get("palette"))
+                            .and_then(|p| p.as_str())
+                            .map(|s| s.to_string());
+
+                        let is_wave = mc.get("isWave").and_then(|w| w.as_bool());
+
+                        items.push(RecentItem {
+                            id: id.clone(),
+                            item_type: "Artist".to_string(),
+                            title,
+                            subtitle: Some("Исполнитель".to_string()),
+                            image_url,
+                            cover_urls: None,
+                            palette,
+                            explicit: false,
+                            last_listening_dttm,
+                            artist_id: Some(id),
+                            artists: None,
+                            is_wave,
+                        });
+                    }
+                    "RadioArtist" => {
+                        let artist_obj = mc.get("artist");
+                        let artist_id = artist_obj
+                            .and_then(|a| a.get("id"))
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                Value::Number(n) => n.to_string(),
+                                _ => String::new(),
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| id.clone());
+
+                        let title = artist_obj
+                            .and_then(|a| a.get("title"))
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Исполнитель")
+                            .to_string();
+
+                        let image_obj = artist_obj.and_then(|a| a.get("image"));
+                        let image_url = image_obj
+                            .and_then(|i| i.get("src"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| format_image_url(s, 400, 400));
+
+                        let palette = image_obj
+                            .and_then(|i| i.get("palette"))
+                            .and_then(|p| p.as_str())
+                            .map(|s| s.to_string());
+
+                        items.push(RecentItem {
+                            id: id.clone(),
+                            item_type: "RadioArtist".to_string(),
+                            title,
+                            subtitle: Some("Поток по артисту".to_string()),
+                            image_url,
+                            cover_urls: None,
+                            palette,
+                            explicit: false,
+                            last_listening_dttm,
+                            artist_id: Some(artist_id),
+                            artists: None,
+                            is_wave: Some(true),
+                        });
+                    }
+                    "RadioTrack" => {
+                        let track_obj = mc.get("track");
+                        let track_id = track_obj
+                            .and_then(|t| t.get("id"))
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                Value::Number(n) => n.to_string(),
+                                _ => String::new(),
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| id.clone());
+
+                        let title = track_obj
+                            .and_then(|t| t.get("title"))
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Трек")
+                            .to_string();
+
+                        let image_obj = track_obj
+                            .and_then(|t| t.get("release"))
+                            .and_then(|r| r.get("image"));
+
+                        let image_url = image_obj
+                            .and_then(|i| i.get("src"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| format_image_url(s, 400, 400));
+
+                        let palette = image_obj
+                            .and_then(|i| i.get("palette"))
+                            .and_then(|p| p.as_str())
+                            .map(|s| s.to_string());
+
+                        items.push(RecentItem {
+                            id: id.clone(),
+                            item_type: "RadioTrack".to_string(),
+                            title,
+                            subtitle: Some("Поток по треку".to_string()),
+                            image_url,
+                            cover_urls: None,
+                            palette,
+                            explicit: false,
+                            last_listening_dttm,
+                            artist_id: Some(track_id),
+                            artists: None,
+                            is_wave: Some(true),
+                        });
+                    }
+                    "EditorialWave" => {
+                        let wave_obj = mc.get("wave");
+                        let title = wave_obj
+                            .and_then(|w| w.get("title"))
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Волна")
+                            .to_string();
+
+                        let desc = wave_obj
+                            .and_then(|w| w.get("description"))
+                            .and_then(|d| d.as_str())
+                            .map(|s| s.to_string());
+
+                        let image_url = wave_obj
+                            .and_then(|w| w.get("image"))
+                            .and_then(|i| i.get("src"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| format_image_url(s, 400, 400));
+
+                        items.push(RecentItem {
+                            id,
+                            item_type: "EditorialWave".to_string(),
+                            title,
+                            subtitle: desc.or_else(|| Some("Волна".to_string())),
+                            image_url,
+                            cover_urls: None,
+                            palette: None,
+                            explicit: false,
+                            last_listening_dttm,
+                            artist_id: None,
+                            artists: None,
+                            is_wave: Some(true),
+                        });
+                    }
+                    "Podcast" => {
+                        let title = mc
+                            .get("title")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Подкаст")
+                            .to_string();
+
+                        let explicit = mc
+                            .get("explicit")
+                            .and_then(|e| e.as_bool())
+                            .unwrap_or(false);
+
+                        let image_url = mc
+                            .get("image")
+                            .and_then(|i| i.get("src"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| format_image_url(s, 400, 400));
+
+                        let author = mc
+                            .get("podcastAuthors")
+                            .and_then(|a| a.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|a| a.get("name"))
+                            .and_then(|n| n.as_str())
+                            .map(|s| s.to_string());
+
+                        items.push(RecentItem {
+                            id,
+                            item_type: "Podcast".to_string(),
+                            title,
+                            subtitle: author.or_else(|| Some("Подкаст".to_string())),
+                            image_url,
+                            cover_urls: None,
+                            palette: None,
+                            explicit,
+                            last_listening_dttm,
+                            artist_id: None,
+                            artists: None,
+                            is_wave: None,
+                        });
+                    }
+                    "Book" => {
+                        let title = mc
+                            .get("title")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("Аудиокнига")
+                            .to_string();
+
+                        let explicit = mc
+                            .get("explicit")
+                            .and_then(|e| e.as_bool())
+                            .unwrap_or(false);
+
+                        let image_url = mc
+                            .get("image")
+                            .and_then(|i| i.get("src"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| format_image_url(s, 400, 400));
+
+                        let author = mc
+                            .get("bookAuthors")
+                            .and_then(|a| a.as_array())
+                            .and_then(|arr| arr.first())
+                            .and_then(|a| a.get("rname"))
+                            .and_then(|n| n.as_str())
+                            .map(|s| s.to_string());
+
+                        items.push(RecentItem {
+                            id,
+                            item_type: "Book".to_string(),
+                            title,
+                            subtitle: author.or_else(|| Some("Аудиокнига".to_string())),
+                            image_url,
+                            cover_urls: None,
+                            palette: None,
+                            explicit,
+                            last_listening_dttm,
+                            artist_id: None,
+                            artists: None,
+                            is_wave: None,
+                        });
+                    }
+                    "RadioStation" => {
+                        let title = mc
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("Радиостанция")
+                            .to_string();
+
+                        let image_url = mc
+                            .get("radioLogoColored")
+                            .and_then(|l| l.get("svg").or_else(|| l.get("png")))
+                            .and_then(|s| s.as_str())
+                            .or_else(|| {
+                                mc.get("radioLogoWhite")
+                                    .and_then(|l| l.get("png"))
+                                    .and_then(|s| s.as_str())
+                            })
+                            .map(|s| s.to_string());
+
+                        items.push(RecentItem {
+                            id,
+                            item_type: "RadioStation".to_string(),
+                            title,
+                            subtitle: Some("Радиостанция".to_string()),
+                            image_url,
+                            cover_urls: None,
+                            palette: None,
+                            explicit: false,
+                            last_listening_dttm,
+                            artist_id: None,
+                            artists: None,
+                            is_wave: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(items)
     }
 
     /// Fetch listening history using the listeningHistory GraphQL query (from trudenboy/zvuk-music).
@@ -4174,6 +4869,408 @@ fragment PlayerTrackData on Track {
             .await?;
 
         Ok(res.url().to_string())
+    }
+
+    /// Fetches listening telemetry statistics for the given (or current) user profile.
+    pub async fn get_personal_statistics(
+        &self,
+        user_id: Option<i64>,
+    ) -> Result<Option<UserStatisticsResponse>, AppError> {
+        let uid = match user_id {
+            Some(id) => id,
+            None => {
+                let profile = self.get_profile().await?;
+                profile.id
+            }
+        };
+
+        if uid == 0 {
+            return Ok(None);
+        }
+
+        let query = r#"query getPersonalStatistics($ids: ID!) {
+            profiles(ids: [$ids]) {
+                id
+                image {
+                    src
+                }
+                userStatistics {
+                    segment {
+                        title
+                        subtitle
+                    }
+                    updateDatetime
+                    statistics {
+                        period
+                        data {
+                            app
+                            listeningStats {
+                                contentType
+                                listeningTime
+                            }
+                            topArtistsStats {
+                                topArtist {
+                                    artist {
+                                        id
+                                        title
+                                        image {
+                                            src
+                                            palette
+                                        }
+                                    }
+                                    listeningTime
+                                }
+                            }
+                            topTracksStats {
+                                track {
+                                    id
+                                    title
+                                    duration
+                                    artists {
+                                        id
+                                        title
+                                    }
+                                    release {
+                                        id
+                                        title
+                                        image {
+                                            src
+                                            palette
+                                        }
+                                    }
+                                }
+                                listeningTime
+                            }
+                            topGenresStats {
+                                genre {
+                                    id
+                                    name
+                                    rname
+                                }
+                                playlistId
+                                listeningTime
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+
+        let vars = serde_json::json!({
+            "ids": uid.to_string()
+        });
+
+        let mut res = self
+            .graphql_op(query, vars.clone(), Some("getPersonalStatistics"))
+            .await;
+
+        // If the full query failed or returned null data, try the lighter query as fallback
+        if res.is_err() || res.as_ref().map(|d| d.get("profiles").is_none()).unwrap_or(true) {
+            log::warn!("[Statistics] Full getPersonalStatistics failed or empty, trying fallback query...");
+            let fallback_query = r#"query getListeningStats($ids: ID!) {
+                profiles(ids: [$ids]) {
+                    id
+                    userStatistics {
+                        updateDatetime
+                        statistics {
+                            period
+                            data {
+                                app
+                                listeningStats {
+                                    listeningTime
+                                }
+                                topTracksStats {
+                                    listeningTime
+                                    track {
+                                        id
+                                        title
+                                        release {
+                                            image {
+                                                src
+                                            }
+                                        }
+                                    }
+                                }
+                                topArtistsStats {
+                                    topArtist {
+                                        listeningTime
+                                        artist {
+                                            id
+                                            title
+                                            image {
+                                                src
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#;
+            if let Ok(fallback_data) = self
+                .graphql_op(fallback_query, vars, Some("getListeningStats"))
+                .await
+            {
+                res = Ok(fallback_data);
+            }
+        }
+
+        let data = match res {
+            Ok(d) => d,
+            Err(e) => {
+                log::warn!("[Statistics] Could not fetch user statistics: {:?}", e);
+                return Ok(None);
+            }
+        };
+
+        let profile_entry = data
+            .get("profiles")
+            .and_then(|p| p.as_array())
+            .and_then(|arr| arr.first());
+
+        let user_stats_val = match profile_entry.and_then(|p| p.get("userStatistics")) {
+            Some(v) if !v.is_null() => v,
+            _ => return Ok(None),
+        };
+
+        // Extract segment
+        let segment = user_stats_val.get("segment").and_then(|s| {
+            if s.is_null() {
+                None
+            } else {
+                let title = s.get("title").and_then(|t| t.as_str())?.to_string();
+                let subtitle = s.get("subtitle").and_then(|t| t.as_str()).map(|st| st.to_string());
+                Some(UserStatisticsSegment { title, subtitle })
+            }
+        });
+
+        let update_datetime = user_stats_val
+            .get("updateDatetime")
+            .and_then(|u| u.as_str())
+            .map(|s| s.to_string());
+
+        let mut statistics_vec = Vec::new();
+        if let Some(stats_arr) = user_stats_val.get("statistics").and_then(|s| s.as_array()) {
+            for period_item in stats_arr {
+                let period = period_item
+                    .get("period")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("ALL")
+                    .to_string();
+
+                let mut platform_data_vec = Vec::new();
+                if let Some(data_arr) = period_item.get("data").and_then(|d| d.as_array()) {
+                    for p_data in data_arr {
+                        let app = p_data
+                            .get("app")
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("ALL")
+                            .to_string();
+
+                        // 1. Listening stats
+                        let mut listening_stats = Vec::new();
+                        let mut sum_minutes = 0u64;
+                        if let Some(l_arr) = p_data.get("listeningStats").and_then(|l| l.as_array()) {
+                            for ls in l_arr {
+                                let c_type = ls
+                                    .get("contentType")
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or("MUSIC")
+                                    .to_string();
+                                let l_time = ls
+                                    .get("listeningTime")
+                                    .and_then(|t| t.as_u64())
+                                    .unwrap_or(0);
+                                sum_minutes = sum_minutes.saturating_add(l_time);
+                                listening_stats.push(ListeningContentTypeStat {
+                                    content_type: c_type,
+                                    listening_time: l_time,
+                                });
+                            }
+                        }
+
+                        // 2. Top Artists
+                        let mut top_artists = Vec::new();
+                        if let Some(a_arr) = p_data.get("topArtistsStats").and_then(|a| a.as_array()) {
+                            for ta_entry in a_arr {
+                                let top_artist = ta_entry.get("topArtist").unwrap_or(ta_entry);
+                                let l_time = top_artist
+                                    .get("listeningTime")
+                                    .and_then(|t| t.as_u64())
+                                    .unwrap_or(0);
+                                if let Some(artist) = top_artist.get("artist") {
+                                    let id = artist
+                                        .get("id")
+                                        .and_then(|i| match i {
+                                            Value::Number(n) => Some(n.to_string()),
+                                            Value::String(s) => Some(s.clone()),
+                                            _ => None,
+                                        });
+                                    let title = artist
+                                        .get("title")
+                                        .or_else(|| artist.get("name"))
+                                        .and_then(|t| t.as_str())
+                                        .unwrap_or("Неизвестный исполнитель")
+                                        .to_string();
+                                    let image_url = artist
+                                        .get("image")
+                                        .and_then(|img| img.get("src"))
+                                        .and_then(|s| s.as_str())
+                                        .map(|src| format_image_url(src, 300, 300));
+                                    let palette = artist
+                                        .get("image")
+                                        .and_then(|img| img.get("palette"))
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.to_string());
+
+                                    top_artists.push(TopArtistStat {
+                                        id,
+                                        title,
+                                        image_url,
+                                        palette,
+                                        listening_time: l_time,
+                                    });
+                                }
+                            }
+                        }
+
+                        // 3. Top Tracks
+                        let mut top_tracks = Vec::new();
+                        if let Some(t_arr) = p_data.get("topTracksStats").and_then(|t| t.as_array()) {
+                            for tt_entry in t_arr {
+                                let l_time = tt_entry
+                                    .get("listeningTime")
+                                    .and_then(|t| t.as_u64())
+                                    .unwrap_or(0);
+                                if let Some(track) = tt_entry.get("track") {
+                                    let id = track
+                                        .get("id")
+                                        .and_then(|i| match i {
+                                            Value::Number(n) => Some(n.to_string()),
+                                            Value::String(s) => Some(s.clone()),
+                                            _ => None,
+                                        });
+                                    let title = track
+                                        .get("title")
+                                        .and_then(|t| t.as_str())
+                                        .unwrap_or("Без названия")
+                                        .to_string();
+                                    let duration = track
+                                        .get("duration")
+                                        .and_then(|d| d.as_u64())
+                                        .map(|d| d as u32);
+                                    let first_artist = track
+                                        .get("artists")
+                                        .and_then(|arr| arr.as_array())
+                                        .and_then(|arr| arr.first());
+                                    let artist_name = first_artist
+                                        .and_then(|a| a.get("title").or_else(|| a.get("name")))
+                                        .and_then(|t| t.as_str())
+                                        .map(|s| s.to_string());
+                                    let artist_id = first_artist
+                                        .and_then(|a| a.get("id"))
+                                        .and_then(|i| match i {
+                                            Value::Number(n) => Some(n.to_string()),
+                                            Value::String(s) => Some(s.clone()),
+                                            _ => None,
+                                        });
+                                    let cover_src = track
+                                        .get("release")
+                                        .and_then(|r| r.get("image"))
+                                        .and_then(|img| img.get("src"))
+                                        .or_else(|| track.get("image").and_then(|img| img.get("src")))
+                                        .and_then(|s| s.as_str());
+                                    let cover_url = cover_src.map(|src| format_image_url(src, 300, 300));
+                                    let palette = track
+                                        .get("release")
+                                        .and_then(|r| r.get("image"))
+                                        .and_then(|img| img.get("palette"))
+                                        .or_else(|| track.get("image").and_then(|img| img.get("palette")))
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.to_string());
+
+                                    top_tracks.push(TopTrackStat {
+                                        id,
+                                        title,
+                                        artist_name,
+                                        artist_id,
+                                        cover_url,
+                                        palette,
+                                        duration,
+                                        listening_time: l_time,
+                                    });
+                                }
+                            }
+                        }
+
+                        // 4. Top Genres
+                        let mut top_genres = Vec::new();
+                        if let Some(g_arr) = p_data.get("topGenresStats").and_then(|g| g.as_array()) {
+                            for tg in g_arr {
+                                let l_time = tg
+                                    .get("listeningTime")
+                                    .and_then(|t| t.as_u64())
+                                    .unwrap_or(0);
+                                let playlist_id = tg
+                                    .get("playlistId")
+                                    .and_then(|p| match p {
+                                        Value::Number(n) => Some(n.to_string()),
+                                        Value::String(s) => Some(s.clone()),
+                                        _ => None,
+                                    });
+                                if let Some(genre) = tg.get("genre") {
+                                    let id = genre
+                                        .get("id")
+                                        .and_then(|i| match i {
+                                            Value::Number(n) => Some(n.to_string()),
+                                            Value::String(s) => Some(s.clone()),
+                                            _ => None,
+                                        });
+                                    let name = genre
+                                        .get("name")
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or("Жанр")
+                                        .to_string();
+                                    let rname = genre
+                                        .get("rname")
+                                        .and_then(|n| n.as_str())
+                                        .map(|s| s.to_string());
+
+                                    top_genres.push(TopGenreStat {
+                                        id,
+                                        name,
+                                        rname,
+                                        playlist_id,
+                                        listening_time: l_time,
+                                    });
+                                }
+                            }
+                        }
+
+                        platform_data_vec.push(PlatformStatisticsData {
+                            app,
+                            listening_stats,
+                            top_artists_stats: top_artists,
+                            top_tracks_stats: top_tracks,
+                            top_genres_stats: top_genres,
+                            total_listening_time: sum_minutes,
+                        });
+                    }
+                }
+
+                statistics_vec.push(PeriodStatisticsData {
+                    period,
+                    data: platform_data_vec,
+                });
+            }
+        }
+
+        Ok(Some(UserStatisticsResponse {
+            update_datetime,
+            segment,
+            statistics: statistics_vec,
+        }))
     }
 }
 

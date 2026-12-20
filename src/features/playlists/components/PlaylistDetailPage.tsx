@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getPlaylist, getTracksByIds, type Playlist, type Track } from '../../../api';
 import { usePlayerStore } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { ArtistLinks } from '../../../components/ArtistLinks';
 import { LikeButton } from '../../../components/LikeButton';
@@ -50,7 +51,15 @@ export function PlaylistDetailPage() {
   const tracksSentinelRef = useRef<HTMLDivElement | null>(null);
   const playlistStateRef = useRef({ loading: false, offset: 0, hasNext: false });
 
-  const { currentTrack, isPlaying, setQueue, togglePlay, startTrackRadio } = usePlayerStore();
+  const { currentTrack, isPlaying, setQueue, togglePlay, startTrackRadio } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      setQueue: s.setQueue,
+      togglePlay: s.togglePlay,
+      startTrackRadio: s.startTrackRadio,
+    }))
+  );
   const { isLiked, toggleLikeTrack } = useFavouritesStore();
   const currentUser = useAuthStore((s) => s.user);
   const checkIsOwner = usePlaylistModalStore((s) => s.checkIsOwner);
@@ -336,6 +345,7 @@ export function PlaylistDetailPage() {
       {backdropCover && (
         <div
           className="artist-backdrop detail-backdrop"
+          data-audio-reactive=""
           aria-hidden="true"
           style={{ opacity: backdropTheme ? 1 : 0, transition: 'opacity 0.35s ease' }}
         >
@@ -558,6 +568,8 @@ export function PlaylistDetailPage() {
                           <img
                             src={track.cover_url}
                             alt={track.title}
+                            loading="lazy"
+                            decoding="async"
                             className="detail-track-thumb"
                           />
                         ) : (

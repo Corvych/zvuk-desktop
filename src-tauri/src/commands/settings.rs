@@ -32,7 +32,7 @@ pub fn get_saved_cache_limit_mb() -> u64 {
 pub fn apply_cache_browser_args() {
     let cache_limit_mb = get_saved_cache_limit_mb();
     let cache_limit_bytes = cache_limit_mb * 1024 * 1024;
-    let js_heap_mb = cache_limit_mb.clamp(256, 1024);
+    let js_heap_mb = cache_limit_mb.clamp(256, 512);
     let extra_args = format!(
         "--disk-cache-size={} --media-cache-size={} --js-flags=--max-old-space-size={} --disable-features=AudioServiceOutOfProcess",
         cache_limit_bytes, cache_limit_bytes, js_heap_mb

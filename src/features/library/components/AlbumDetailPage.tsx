@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getAlbum, type Album } from '../../../api';
 import { usePlayerStore } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { ArtistLinks } from '../../../components/ArtistLinks';
 import { LikeButton } from '../../../components/LikeButton';
@@ -43,7 +44,15 @@ export function AlbumDetailPage() {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [backdropTheme, setBackdropTheme] = useState<MonetTheme | null>(null);
 
-  const { currentTrack, isPlaying, setQueue, togglePlay, startTrackRadio } = usePlayerStore();
+  const { currentTrack, isPlaying, setQueue, togglePlay, startTrackRadio } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      setQueue: s.setQueue,
+      togglePlay: s.togglePlay,
+      startTrackRadio: s.startTrackRadio,
+    }))
+  );
   const { isLiked, toggleLikeTrack, isAlbumLiked, toggleLikeAlbum } = useFavouritesStore();
 
   useEffect(() => {
@@ -198,6 +207,7 @@ export function AlbumDetailPage() {
       {album.cover_url && (
         <div
           className="artist-backdrop detail-backdrop"
+          data-audio-reactive=""
           aria-hidden="true"
           style={{ opacity: backdropTheme ? 1 : 0, transition: 'opacity 0.35s ease' }}
         >

@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { getLikedTracks, getLikedAlbums, getPersonalWave, getTracksByIds, type Track, type Album } from '../../../api';
 import { usePlayerStore } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../favouritesStore';
 import { formatTime, pluralizeTracks } from '../../../lib/formatters';
 import { ArtistLinks } from '../../../components/ArtistLinks';
@@ -82,7 +83,19 @@ export function FavouritesPage() {
     isWaveMode,
     waveMood,
     startTrackRadio,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      setQueue: s.setQueue,
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      togglePlay: s.togglePlay,
+      startWave: s.startWave,
+      setWaveMood: s.setWaveMood,
+      isWaveMode: s.isWaveMode,
+      waveMood: s.waveMood,
+      startTrackRadio: s.startTrackRadio,
+    }))
+  );
 
   const isFavoriteWaveActive = isWaveMode && waveMood?.discovery === 'favorite';
   const isFavoriteWavePlaying = isFavoriteWaveActive && isPlaying;
@@ -481,7 +494,7 @@ export function FavouritesPage() {
       } as React.CSSProperties}
     >
       {/* ─── Favourites Backdrop Artwork (Frameless Right-Flank Background Bleed with Vignette) ─── */}
-      <div className="artist-backdrop favorites-backdrop" aria-hidden="true">
+      <div className="artist-backdrop favorites-backdrop" data-audio-reactive="" aria-hidden="true">
         <div
           className={`artist-backdrop__glow ${(isLikedTracksPlaying || isFavoriteWavePlaying) ? 'artist-backdrop__glow--reactive' : ''}`}
         >
@@ -732,6 +745,8 @@ export function FavouritesPage() {
                         <img
                           src={track.cover_url}
                           alt={track.title}
+                          loading="lazy"
+                          decoding="async"
                           className="favorites-table__cover"
                         />
                       ) : (
@@ -874,6 +889,8 @@ export function FavouritesPage() {
                     <img
                       src={album.cover_url}
                       alt={album.title}
+                      loading="lazy"
+                      decoding="async"
                       style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                     />
                   ) : (

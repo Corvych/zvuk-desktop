@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { sampleByteFrequencyData } from '../audioService';
+import { sampleAudioBands } from '../audioService';
 import { useWindowFreezeStore, getIsWindowFrozen } from '../../../lib/windowFreezeStore';
 
 export type BackdropMode = 'fluid' | 'lava' | 'off';
@@ -21,7 +21,7 @@ void main() {
 
 // ─── SHADER 1: LIVING LIQUID SILK / EXPANSIVE FABRIC GRADIENT ────────────────
 const FRAG_SHADER_FLUID = `
-precision highp float;
+precision mediump float;
 
 uniform vec2 u_resolution;
 uniform float u_time;
@@ -126,7 +126,7 @@ void main() {
 
 // ─── SHADER 2: RETRO-FUTURISTIC AUDIO-REACTIVE LAVA LAMP (METABALLS) ────────
 const FRAG_SHADER_LAVA = `
-precision highp float;
+precision mediump float;
 
 uniform vec2 u_resolution;
 uniform float u_time;
@@ -429,7 +429,6 @@ export function FluidBackdropVisualizer({
         antialias: false,
         depth: false,
         stencil: false,
-        powerPreference: 'high-performance',
       });
     } catch {
       gl = null;
@@ -476,9 +475,11 @@ export function FluidBackdropVisualizer({
 
     const resize = () => {
       if (!canvas || !gl) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.0);
-      const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-      const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      // Soft gradient/metaball shaders upscale cleanly via GPU bilinear filtering;
+      // 0.45x internal scale cuts fragment shader pixel count by ~5x.
+      const scale = 0.45;
+      const w = Math.max(1, Math.floor(canvas.clientWidth * scale));
+      const h = Math.max(1, Math.floor(canvas.clientHeight * scale));
 
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
@@ -501,8 +502,12 @@ export function FluidBackdropVisualizer({
         return;
       }
 
-      // Throttle: ≥75 FPS (11ms target, prevents frame drops on 60Hz/75Hz+ displays), ~12 FPS when window is blurred/unfocused (saving GPU/battery)
-      const targetInterval = document.hasFocus() ? 11 : 80;
+      // Throttle: ~60 FPS when focused & playing (clean 60Hz vsync), ~30 FPS when paused, ~10 FPS when unfocused
+      const targetInterval = !document.hasFocus()
+        ? 100
+        : isPlayingRef.current
+          ? 15
+          : 32;
       if (now - lastFrameTime < targetInterval) {
         animId = requestAnimationFrame(render);
         return;
@@ -529,47 +534,37 @@ export function FluidBackdropVisualizer({
       // Audio-reactive analysis
       let hasReal = false;
 
-      if (sampleByteFrequencyData(freqArray)) {
-        // Scan audible bins 1–28, skip bin 0 (DC offset artifact).
-        let sum = 0;
-        for (let i = 1; i < 28; i++) sum += freqArray[i];
+      const bands = sampleAudioBands(freqArray);
+      if (bands) {
+        hasReal = true;
+        const rawBass = bands.bass;
+        const rawMid = bands.mid;
+        const rawEnergy = rawBass * 0.6 + rawMid * 0.4;
 
-        // Noise gate: sum>80 across 27 bins safely rejects silence/codec DC leakage.
-        if (sum > 80) {
-          hasReal = true;
-          // Bass: bins 1–4 (skip DC bin 0); Mid: bins 5–14
-          const rawBass = (freqArray[1] + freqArray[2] + freqArray[3] + freqArray[4]) / (4 * 255);
-          const rawMid =
-            (freqArray[5] + freqArray[6] + freqArray[7] + freqArray[8] + freqArray[9] +
-             freqArray[10] + freqArray[11] + freqArray[12] + freqArray[13] + freqArray[14]) /
-            (10 * 255);
-          const rawEnergy = rawBass * 0.6 + rawMid * 0.4;
+        // Update slow-moving baseline (τ ≈ 2–3 s): tracks the "steady-state" loudness.
+        // Rises slowly, falls even slower — always lags behind instantaneous peaks.
+        const baselineUp = 0.004;
+        const baselineDown = 0.002;
+        baselineBass   += (rawBass   - baselineBass)   * (rawBass   > baselineBass   ? baselineUp : baselineDown);
+        baselineMid    += (rawMid    - baselineMid)    * (rawMid    > baselineMid    ? baselineUp : baselineDown);
+        baselineEnergy += (rawEnergy - baselineEnergy) * (rawEnergy > baselineEnergy ? baselineUp : baselineDown);
 
-          // Update slow-moving baseline (τ ≈ 2–3 s): tracks the "steady-state" loudness.
-          // Rises slowly, falls even slower — always lags behind instantaneous peaks.
-          const baselineUp = 0.004;
-          const baselineDown = 0.002;
-          baselineBass   += (rawBass   - baselineBass)   * (rawBass   > baselineBass   ? baselineUp : baselineDown);
-          baselineMid    += (rawMid    - baselineMid)    * (rawMid    > baselineMid    ? baselineUp : baselineDown);
-          baselineEnergy += (rawEnergy - baselineEnergy) * (rawEnergy > baselineEnergy ? baselineUp : baselineDown);
+        // Relative signal: only the EXCESS above baseline reaches the shader.
+        // Multiply by 4 so a typical transient (20–30% above baseline) maps
+        // to 0.8–1.2 instead of 0.05–0.08 — giving the shader real headroom.
+        const REL_AMP = 4.0;
+        const relBass   = Math.min(1.0, Math.max(0, rawBass   - baselineBass   * 0.80) * REL_AMP);
+        const relMid    = Math.min(1.0, Math.max(0, rawMid    - baselineMid    * 0.80) * REL_AMP);
+        const relEnergy = Math.min(1.0, Math.max(0, rawEnergy - baselineEnergy * 0.80) * REL_AMP);
 
-          // Relative signal: only the EXCESS above baseline reaches the shader.
-          // Multiply by 4 so a typical transient (20–30% above baseline) maps
-          // to 0.8–1.2 instead of 0.05–0.08 — giving the shader real headroom.
-          const REL_AMP = 4.0;
-          const relBass   = Math.min(1.0, Math.max(0, rawBass   - baselineBass   * 0.80) * REL_AMP);
-          const relMid    = Math.min(1.0, Math.max(0, rawMid    - baselineMid    * 0.80) * REL_AMP);
-          const relEnergy = Math.min(1.0, Math.max(0, rawEnergy - baselineEnergy * 0.80) * REL_AMP);
+        // Moderate attack — snappy but not jarring; longer tail for organic feel
+        const bassSpeed   = relBass   > smoothedBass   ? 0.22 : 0.10;
+        const midSpeed    = relMid    > smoothedMid    ? 0.18 : 0.09;
+        const energySpeed = relEnergy > smoothedEnergy ? 0.20 : 0.10;
 
-          // Moderate attack — snappy but not jarring; longer tail for organic feel
-          const bassSpeed   = relBass   > smoothedBass   ? 0.22 : 0.10;
-          const midSpeed    = relMid    > smoothedMid    ? 0.18 : 0.09;
-          const energySpeed = relEnergy > smoothedEnergy ? 0.20 : 0.10;
-
-          smoothedBass   += (relBass   - smoothedBass)   * bassSpeed;
-          smoothedMid    += (relMid    - smoothedMid)    * midSpeed;
-          smoothedEnergy += (relEnergy - smoothedEnergy) * energySpeed;
-        }
+        smoothedBass   += (relBass   - smoothedBass)   * bassSpeed;
+        smoothedMid    += (relMid    - smoothedMid)    * midSpeed;
+        smoothedEnergy += (relEnergy - smoothedEnergy) * energySpeed;
       }
 
       if (!hasReal) {
