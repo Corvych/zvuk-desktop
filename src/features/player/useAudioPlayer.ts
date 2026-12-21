@@ -2,7 +2,8 @@ import { useEffect, useRef, useCallback } from 'react';
 import Hls from 'hls.js';
 import { invoke } from '@tauri-apps/api/core';
 import { usePlayerStore } from './playerStore';
-import { getStreamUrl, getTrack, type Track } from '../../api';
+import { getStreamUrl, getTrack, logPlaybackDebug, type Track } from '../../api';
+import { showToast } from '../../components/Toast';
 import { useSberCastStore, savePreCastVolume, restorePreCastVolume } from '../sbercast/sbercastStore';
 import {
   sbercastPlayTrack,
@@ -14,6 +15,7 @@ import {
 import {
   getDeckAudio,
   setupAudioContext,
+  installAudioGestureResume,
   resumeAudioContext,
   clearAudioSource,
   setMasterVolume,
@@ -71,6 +73,7 @@ export function useAudioPlayer() {
   const pendingCrossfadeRef = useRef<PendingCrossfade | null>(null);
   const fadeRafRef = useRef<number | null>(null);
   const lastCastTrackIdRef = useRef<string | null>(null);
+  const fallbackAttemptedForRef = useRef<string | number | null>(null);
 
   const isSberCastConnected = useSberCastStore((state) => state.isConnected);
   const prevSberCastConnectedRef = useRef(isSberCastConnected);
@@ -189,19 +192,32 @@ export function useAudioPlayer() {
           lowLatencyMode: true,
           loader: CustomHlsLoader as any,
         });
+        let mediaRecoverAttempts = 0;
+        let networkRecoverAttempts = 0;
 
         hls.on(Hls.Events.ERROR, (_event, data) => {
           console.warn('[HLS Audio Player] HLS error:', data);
           if (data.fatal) {
+            logPlaybackDebug(
+              `HLS fatal error: type=${data.type} details=${data.details} err=${data.error?.message || ''}`
+            );
             switch (data.type) {
               case Hls.ErrorTypes.MEDIA_ERROR:
-                console.warn('[HLS Audio Player] Fatal media error, attempting recovery...');
-                hls.recoverMediaError();
-                return;
+                if (mediaRecoverAttempts < 2) {
+                  mediaRecoverAttempts += 1;
+                  console.warn('[HLS Audio Player] Fatal media error, attempting recovery...');
+                  hls.recoverMediaError();
+                  return;
+                }
+                break;
               case Hls.ErrorTypes.NETWORK_ERROR:
-                console.warn('[HLS Audio Player] Fatal network error, attempting startLoad...');
-                hls.startLoad();
-                return;
+                if (networkRecoverAttempts < 2) {
+                  networkRecoverAttempts += 1;
+                  console.warn('[HLS Audio Player] Fatal network error, attempting startLoad...');
+                  hls.startLoad();
+                  return;
+                }
+                break;
               default:
                 console.error('[HLS Audio Player] Fatal unrecoverable error:', data.type, data.details);
                 break;
@@ -211,9 +227,11 @@ export function useAudioPlayer() {
             if (hlsRefs.current[deckId] === hls) {
               hlsRefs.current[deckId] = null;
             }
-            // Fallback to high MP3 if HLS fails (e.g. keyserver blocked by VPN)
+            // Fallback to high MP3 if HLS fails (e.g. keyserver or MSE codec unsupported)
             const curr = usePlayerStore.getState().currentTrack;
-            if (curr && activeDeckRef.current === deckId) {
+            if (curr && activeDeckRef.current === deckId && fallbackAttemptedForRef.current !== curr.id) {
+              fallbackAttemptedForRef.current = curr.id;
+              logPlaybackDebug(`HLS falling back to high MP3 for track ${curr.id}`);
               getStreamUrl(curr.id, 'high')
                 .then((fallbackInfo) => {
                   if (deckAudioRefs.current[deckId] && activeDeckRef.current === deckId) {
@@ -221,7 +239,13 @@ export function useAudioPlayer() {
                     attachStream(deckId, fallbackInfo.url);
                   }
                 })
-                .catch((e) => console.error('[Audio Player] Fallback stream failed:', e));
+                .catch((e) => {
+                  console.error('[Audio Player] Fallback stream failed:', e);
+                  logPlaybackDebug(`Fallback stream failed: ${String(e)}`);
+                  showToast('Не удалось воспроизвести трек', 'error');
+                });
+            } else {
+              showToast('Ошибка декодирования аудиопотока', 'error');
             }
           }
         });
@@ -289,10 +313,17 @@ export function useAudioPlayer() {
             } catch {}
           }
           if (usePlayerStore.getState().isPlaying && activeDeckRef.current === deckId) {
+            resumeAudioContext();
             audio
               .play()
               .then(markIncomingPlaying)
-              .catch((err) => console.warn('[Audio Player] Play error:', err));
+              .catch((err) => {
+                console.warn('[Audio Player] Play error:', err);
+                logPlaybackDebug(`HLS play() rejected: ${err?.name || ''} ${err?.message || err}`);
+                if (err?.name !== 'AbortError') {
+                  showToast('Не удалось запустить воспроизведение', 'error');
+                }
+              });
           }
         });
 
@@ -308,10 +339,17 @@ export function useAudioPlayer() {
         } catch {}
       }
       if (usePlayerStore.getState().isPlaying && activeDeckRef.current === deckId) {
+        resumeAudioContext();
         audio
           .play()
           .then(markIncomingPlaying)
-          .catch((err) => console.warn('[Audio Player] Play error:', err));
+          .catch((err) => {
+            console.warn('[Audio Player] Play error:', err);
+            logPlaybackDebug(`Direct play() rejected: ${err?.name || ''} ${err?.message || err}`);
+            if (err?.name !== 'AbortError') {
+              showToast('Не удалось запустить воспроизведение', 'error');
+            }
+          });
       }
     },
     [destroyDeckHls]
@@ -323,6 +361,7 @@ export function useAudioPlayer() {
     const audio1 = getDeckAudio(1);
     deckAudioRefs.current = [audio0, audio1];
     setupAudioContext();
+    installAudioGestureResume();
     setDeckGain(0, 1);
     setDeckGain(1, 0);
 
@@ -403,14 +442,40 @@ export function useAudioPlayer() {
         nextTrack(false);
       };
 
+      const onError = () => {
+        if (deckId !== activeDeckRef.current) return;
+        const hasSrc = Boolean(audio.getAttribute('src')) || Boolean(hlsRefs.current[deckId]);
+        if (!hasSrc) return;
+        const code = audio.error?.code;
+        const msg = audio.error?.message || '';
+        logPlaybackDebug(`Audio element error: code=${code} msg=${msg} src=${audio.currentSrc || ''}`);
+        const curr = usePlayerStore.getState().currentTrack;
+        const pref = usePlayerStore.getState().quality;
+        if (curr && pref === 'flac' && fallbackAttemptedForRef.current !== curr.id) {
+          fallbackAttemptedForRef.current = curr.id;
+          getStreamUrl(curr.id, 'high')
+            .then((fallbackInfo) => {
+              if (deckAudioRefs.current[deckId] && activeDeckRef.current === deckId) {
+                usePlayerStore.getState().setStreamInfo(fallbackInfo);
+                attachStream(deckId, fallbackInfo.url);
+              }
+            })
+            .catch(() => showToast('Не удалось воспроизвести трек', 'error'));
+        } else {
+          showToast(`Ошибка воспроизведения аудио (код ${code ?? '?'})`, 'error');
+        }
+      };
+
       audio.addEventListener('timeupdate', onTimeUpdate);
       audio.addEventListener('loadedmetadata', onLoadedMetadata);
       audio.addEventListener('ended', onEnded);
+      audio.addEventListener('error', onError);
 
       return () => {
         audio.removeEventListener('timeupdate', onTimeUpdate);
         audio.removeEventListener('loadedmetadata', onLoadedMetadata);
         audio.removeEventListener('ended', onEnded);
+        audio.removeEventListener('error', onError);
       };
     };
 
@@ -429,7 +494,7 @@ export function useAudioPlayer() {
       cleanup0();
       cleanup1();
     };
-  }, [setProgress, setDuration, nextTrack, stopDeck, startCrossfadeLoop, destroyDeckHls]);
+  }, [setProgress, setDuration, nextTrack, stopDeck, startCrossfadeLoop, destroyDeckHls, attachStream]);
 
   // Apply user-initiated seek to active deck
   useEffect(() => {
@@ -511,6 +576,7 @@ export function useAudioPlayer() {
       }
 
       loadingTrackIdRef.current = currentTrack.id;
+      fallbackAttemptedForRef.current = null;
       try {
         const preferredQuality = usePlayerStore.getState().quality;
         const streamInfo = await getStreamUrl(currentTrack.id, preferredQuality);
@@ -536,6 +602,8 @@ export function useAudioPlayer() {
         attachStream(targetDeck, streamInfo.url, startTime);
       } catch (err) {
         console.error('[Audio Player] Failed to fetch stream URL:', err);
+        logPlaybackDebug(`getStreamUrl failed for ${currentTrack.id}: ${String(err)}`);
+        showToast(err instanceof Error ? err.message : String(err), 'error');
         if (pendingCrossfadeRef.current?.incomingDeck === targetDeck) {
           cancelCrossfade();
         }
@@ -670,7 +738,13 @@ export function useAudioPlayer() {
             } catch {}
           }
         }
-        audio.play().catch((err) => console.warn('[Audio Player] Play toggle error:', err));
+        audio.play().catch((err) => {
+          console.warn('[Audio Player] Play toggle error:', err);
+          logPlaybackDebug(`Play toggle rejected: ${err?.name || ''} ${err?.message || err}`);
+          if (err?.name !== 'AbortError') {
+            showToast('Не удалось запустить воспроизведение', 'error');
+          }
+        });
       } else if (currentTrack && loadingTrackIdRef.current !== currentTrack.id) {
         const preferredQuality = usePlayerStore.getState().quality;
         const currentProgress = usePlayerStore.getState().progress || 0;
@@ -685,7 +759,11 @@ export function useAudioPlayer() {
             activeTrackIdRef.current = currentTrack.id;
             attachStream(deckId, streamInfo.url, currentProgress);
           })
-          .catch((err) => console.error('[Audio Player] Failed to fetch stream URL on play:', err))
+          .catch((err) => {
+            console.error('[Audio Player] Failed to fetch stream URL on play:', err);
+            logPlaybackDebug(`getStreamUrl on play failed: ${String(err)}`);
+            showToast(err instanceof Error ? err.message : String(err), 'error');
+          })
           .finally(() => {
             if (loadingTrackIdRef.current === currentTrack.id) {
               loadingTrackIdRef.current = null;

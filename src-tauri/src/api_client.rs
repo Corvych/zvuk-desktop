@@ -193,6 +193,8 @@ pub struct ZvukApiClient {
     http: reqwest::Client,
     token: Arc<RwLock<Option<String>>>,
     session: Arc<RwLock<Option<AuthSession>>>,
+    #[cfg(target_os = "macos")]
+    audio_proxy: crate::audio_proxy::AudioProxy,
 }
 
 impl ZvukApiClient {
@@ -203,11 +205,21 @@ impl ZvukApiClient {
             .build()
             .expect("Failed to create HTTP client");
 
+        #[cfg(target_os = "macos")]
+        let audio_proxy = crate::audio_proxy::AudioProxy::new(http.clone());
+
         Self {
             http,
             token: Arc::new(RwLock::new(None)),
             session: Arc::new(RwLock::new(None)),
+            #[cfg(target_os = "macos")]
+            audio_proxy,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn start_audio_proxy(&self) {
+        self.audio_proxy.start();
     }
 
     /// Set the full authentication session.
@@ -526,6 +538,7 @@ impl ZvukApiClient {
             if !errors.is_empty() {
                 println!("[GraphQL Errors] {:?}", errors);
                 log::warn!("[GraphQL Errors] {:?}", errors);
+                Self::stream_debug_log(&format!("[GraphQL Errors] op={:?}: {:?}", operation_name, errors));
             }
         }
 
@@ -679,11 +692,25 @@ impl ZvukApiClient {
 
     // ─── Audio Stream ───────────────────────────────────────────────────
 
-    fn stream_debug_log(msg: &str) {
+    pub fn stream_debug_log(msg: &str) {
+        #[cfg(target_os = "macos")]
+        let log_path = std::env::var_os("HOME")
+            .map(|h| {
+                let dir = std::path::PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("com.corvych.zvuk-desktop");
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join("stream_debug.log")
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("stream_debug.log"));
+        #[cfg(not(target_os = "macos"))]
+        let log_path = std::path::PathBuf::from("stream_debug.log");
+
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("stream_debug.log")
+            .open(&log_path)
         {
             use std::io::Write;
             let _ = writeln!(f, "[STREAM_DEBUG] {}", msg);
@@ -729,7 +756,7 @@ impl ZvukApiClient {
             }
         }
 
-        if let Ok(Ok(resp)) = probe_res {
+        if let Ok(Ok(mut resp)) = probe_res {
             let total_size_from_range = resp
                 .headers()
                 .get("Content-Range")
@@ -738,7 +765,20 @@ impl ZvukApiClient {
                 .and_then(|len_str| len_str.parse::<u64>().ok())
                 .or_else(|| resp.content_length());
 
-            if let Ok(bytes) = resp.bytes().await {
+            let mut bytes = Vec::with_capacity(8192);
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                let remaining = 65536usize.saturating_sub(bytes.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = std::cmp::min(remaining, chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                if bytes.len() >= 65536 {
+                    break;
+                }
+            }
+
+            if !bytes.is_empty() {
                 Self::stream_debug_log(&format!(
                     "probe received {} bytes, first 16 bytes: {:02X?}",
                     bytes.len(),
@@ -1057,8 +1097,13 @@ impl ZvukApiClient {
                     StreamQuality::Mid
                 };
 
+                #[cfg(target_os = "macos")]
+                let final_url = self.audio_proxy.register_and_wrap_url(url).await;
+                #[cfg(not(target_os = "macos"))]
+                let final_url = url.to_string();
+
                 return Ok(StreamInfo {
-                    url: url.to_string(),
+                    url: final_url,
                     quality: effective_quality,
                     codec,
                     bitrate,
@@ -1070,6 +1115,13 @@ impl ZvukApiClient {
                 });
             }
         }
+
+        Self::stream_debug_log(&format!(
+            "get_stream_url missing stream for id={}, quality={}, data={}",
+            id,
+            quality,
+            serde_json::to_string(&data).unwrap_or_default()
+        ));
 
         Err(AppError::NotFound(format!(
             "Аудиопоток для трека {} недоступен",

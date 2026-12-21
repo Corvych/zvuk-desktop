@@ -47,7 +47,9 @@ export function clearAudioSource(audio: HTMLAudioElement) {
   try {
     audio.pause();
     audio.removeAttribute('src');
-    audio.src = '';
+    while (audio.firstChild) {
+      audio.removeChild(audio.firstChild);
+    }
     audio.load();
   } catch (err) {
     console.warn('[AudioService] Failed to clear audio source:', err);
@@ -186,8 +188,20 @@ export function sampleByteFrequencyData(outArray: Uint8Array): boolean {
   return true;
 }
 
+let gestureResumeInstalled = false;
+
+export function installAudioGestureResume() {
+  if (gestureResumeInstalled || typeof window === 'undefined') return;
+  gestureResumeInstalled = true;
+  const resumeOnGesture = () => {
+    resumeAudioContext();
+  };
+  window.addEventListener('pointerdown', resumeOnGesture, { capture: true, passive: true });
+  window.addEventListener('keydown', resumeOnGesture, { capture: true, passive: true });
+}
+
 export function resumeAudioContext() {
-  if (audioContext && audioContext.state === 'suspended') {
+  if (audioContext && audioContext.state !== 'running') {
     audioContext.resume().catch(() => {});
   }
 }

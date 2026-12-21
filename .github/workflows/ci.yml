@@ -21,8 +21,12 @@ on:
 
 jobs:
   test-and-check:
-    name: Typecheck & Cargo Check
-    runs-on: windows-latest
+    name: Typecheck & Cargo Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository

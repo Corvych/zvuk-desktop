@@ -285,8 +285,12 @@ export const getArtistReleases = (id: number, cursor?: string, limit?: number) =
   invoke<ArtistReleasesPage>('get_artist_releases', { id, cursor, limit });
 
 export const getStreamUrl = (id: number, quality: string) =>
-
   invoke<StreamInfo>('get_stream_url', { id, quality });
+
+export const logPlaybackDebug = (message: string) => {
+  if (!isTauri()) return;
+  invoke<void>('log_playback_debug', { message }).catch(() => {});
+};
 
 export const getLyrics = (id: number) =>
   invoke<LyricsInfo | null>('get_lyrics', { id });

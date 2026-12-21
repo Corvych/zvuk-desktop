@@ -112,10 +112,13 @@ pub async fn open_sber_id_login(app: AppHandle) -> Result<(), AppError> {
                 }, 200);
             }
 
+            const DIRECT_ID_URL = 'https://id.zvuk.com/?theme=dark&targets=pr.zvuk.com&redirect_url=' + encodeURIComponent('https://zvuk.com/');
+
             async function checkAuth() {
                 if (authCompleted) return;
                 try {
-                    if (!window.location.hostname.includes('zvuk.com')) return;
+                    const host = window.location.hostname;
+                    if (host !== 'zvuk.com' && host !== 'www.zvuk.com') return;
 
                     let cookieData = null;
                     try {
@@ -139,8 +142,15 @@ pub async fn open_sber_id_login(app: AppHandle) -> Result<(), AppError> {
                         if (r && r.token) {
                             if (r.is_anonymous !== true && (r.is_registered === true || r.name || r.username || r.external_profile)) {
                                 onAuthSuccess(r.token, cookieData);
+                                return;
                             }
                         }
+                    }
+
+                    // zvuk.com/login embeds id.zvuk.com in an iframe which is blocked by CSP frame-ancestors 'self'.
+                    // Redirect directly to id.zvuk.com if not authenticated yet.
+                    if (window.location.pathname.startsWith('/login')) {
+                        window.location.replace(DIRECT_ID_URL);
                     }
                 } catch(e) {}
             }
@@ -153,7 +163,8 @@ pub async fn open_sber_id_login(app: AppHandle) -> Result<(), AppError> {
             // Floating manual trigger buttons for instant completion and switching account
             function injectBanner() {
                 try {
-                    if (!window.location.hostname.includes('zvuk.com')) return;
+                    const host = window.location.hostname;
+                    if (host !== 'zvuk.com' && host !== 'www.zvuk.com') return;
                     if (document.getElementById('__tauri_auth_container__')) return;
 
                     const container = document.createElement('div');
@@ -201,12 +212,14 @@ pub async fn open_sber_id_login(app: AppHandle) -> Result<(), AppError> {
         })();
     "#;
 
-    let login_url = reqwest::Url::parse("https://zvuk.com/login")
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let login_url = reqwest::Url::parse(
+        "https://id.zvuk.com/?theme=dark&targets=pr.zvuk.com&redirect_url=https%3A%2F%2Fzvuk.com%2F",
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))?;
 
     let app_handle = app.clone();
 
-    WebviewWindowBuilder::new(&app, "sberid-login", WebviewUrl::External(login_url))
+    let mut builder = WebviewWindowBuilder::new(&app, "sberid-login", WebviewUrl::External(login_url))
         .title("Вход через Сбер ID — Звук")
         .inner_size(540.0, 720.0)
         .min_inner_size(420.0, 560.0)
@@ -217,6 +230,7 @@ pub async fn open_sber_id_login(app: AppHandle) -> Result<(), AppError> {
         .minimizable(true)
         .closable(true)
         .incognito(true)
+        .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Allow)
         .initialization_script(script)
         .on_navigation(move |url| {
             let url_str = url.as_str();
@@ -244,7 +258,7 @@ pub async fn open_sber_id_login(app: AppHandle) -> Result<(), AppError> {
                         return false; // Intercept dummy URL navigation
                     }
                 }
-            } else if url_str.contains("zvuk.com") {
+            } else if url_str.starts_with("https://zvuk.com") || url_str.starts_with("https://www.zvuk.com") {
                 // If user navigates within zvuk.com (e.g. redirected back after Sber ID)
                 let app_clone = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
@@ -286,7 +300,14 @@ pub async fn open_sber_id_login(app: AppHandle) -> Result<(), AppError> {
                 });
             }
             true
-        })
+        });
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+    }
+
+    builder
         .build()
         .map_err(|e| AppError::Internal(e.to_string()))?;
 

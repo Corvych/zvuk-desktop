@@ -108,5 +108,11 @@ pub async fn resolve_redirect(
     state.api_client.resolve_redirect(&url).await
 }
 
+/// Write frontend audio playback diagnostic message to stream_debug.log.
+#[tauri::command]
+pub fn log_playback_debug(message: String) {
+    crate::api_client::ZvukApiClient::stream_debug_log(&format!("[FRONTEND] {}", message));
+}
+
 
 

@@ -1,4 +1,6 @@
 mod api_client;
+#[cfg(target_os = "macos")]
+mod audio_proxy;
 mod audio_session;
 mod commands;
 mod discord_rpc;
@@ -68,7 +70,17 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED
+                        | tauri_plugin_window_state::StateFlags::VISIBLE
+                        | tauri_plugin_window_state::StateFlags::FULLSCREEN,
+                )
+                .build(),
+        )
         .manage(AppState::new())
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
@@ -137,6 +149,8 @@ pub fn run() {
                 }
             }
             commands::auth::start_global_auth_listener(app.handle().clone());
+            #[cfg(target_os = "macos")]
+            app.state::<AppState>().api_client.start_audio_proxy();
             app.manage(std::sync::Arc::new(sbercast::SberCastManager::new(app.handle().clone())));
             #[cfg(windows)]
             audio_session::windows_audio::set_audio_session_name_async("Zvuk Desktop");
@@ -172,6 +186,7 @@ pub fn run() {
             commands::tracks::fetch_proxy,
             commands::tracks::fetch_image_bytes,
             commands::tracks::resolve_redirect,
+            commands::tracks::log_playback_debug,
 
             // Search
             commands::search::search,

@@ -3,9 +3,31 @@ use std::path::PathBuf;
 pub const DEFAULT_CACHE_LIMIT_MB: u64 = 500;
 
 pub fn get_settings_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return Some(
             PathBuf::from(appdata)
+                .join("com.corvych.zvuk-desktop")
+                .join("app_settings.json"),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("com.corvych.zvuk-desktop")
+                .join("app_settings.json"),
+        );
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    {
+        return Some(
+            config
                 .join("com.corvych.zvuk-desktop")
                 .join("app_settings.json"),
         );
