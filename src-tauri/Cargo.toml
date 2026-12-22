@@ -20,7 +20,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", features = ["json", "cookies", "rustls-tls"] }
 tokio = { version = "1", features = ["full"] }
-keyring = "3"
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
@@ -34,8 +33,8 @@ futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3", features = ["apple-native"] }
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = "3"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

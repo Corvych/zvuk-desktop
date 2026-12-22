@@ -193,6 +193,7 @@ pub struct ZvukApiClient {
     http: reqwest::Client,
     token: Arc<RwLock<Option<String>>>,
     session: Arc<RwLock<Option<AuthSession>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(target_os = "macos")]
     audio_proxy: crate::audio_proxy::AudioProxy,
 }
@@ -212,6 +213,7 @@ impl ZvukApiClient {
             http,
             token: Arc::new(RwLock::new(None)),
             session: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(target_os = "macos")]
             audio_proxy,
         }
@@ -265,15 +267,33 @@ impl ZvukApiClient {
 
     /// Refreshes the authentication session using the Zvuk cookieAPI endpoint.
     pub async fn refresh_session(&self) -> Result<AuthSession, AppError> {
+        self.refresh_session_for_token(None).await
+    }
+
+    /// Serialized session refresh; skips duplicate network refresh if another task
+    /// already replaced `failed_access_token` while waiting on `refresh_lock`.
+    pub async fn refresh_session_for_token(
+        &self,
+        failed_access_token: Option<&str>,
+    ) -> Result<AuthSession, AppError> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+
         let current_session = {
             let guard = self.session.read().await;
             guard.clone()
         };
 
         let session = current_session.ok_or(AppError::Unauthorized)?;
-        let rt = session.refresh_token.as_deref().unwrap_or("");
+        if let Some(failed) = failed_access_token {
+            if !session.access_token.is_empty() && session.access_token != failed {
+                return Ok(session);
+            }
+        }
+
+        let rt = session.refresh_token.as_deref().unwrap_or("").trim();
         if rt.is_empty() {
             log::warn!("[Zvuk API] Cannot refresh session: no refresh_token available");
+            Self::stream_debug_log("[Auth] Refresh skipped: no refresh_token stored");
             return Err(AppError::Unauthorized);
         }
 
@@ -319,51 +339,61 @@ impl ZvukApiClient {
         let body_text = res.text().await.unwrap_or_default();
 
         if is_vpn_or_waf_blocked(status, &body_text) {
+            Self::stream_debug_log(&format!("[Auth] Refresh blocked by WAF/VPN (status={})", status));
             return Err(AppError::VpnBlocked);
         }
 
         if !status.is_success() {
             log::warn!("[Zvuk API] Refresh failed with status: {}", status);
-            return Err(AppError::Unauthorized);
+            Self::stream_debug_log(&format!("[Auth] cookieAPI failed with status={}", status));
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(AppError::Unauthorized);
+            }
+            return Err(AppError::Api {
+                status: status.as_u16(),
+                message: format!("Token refresh failed with status {}", status),
+            });
         }
 
         let json: Value = match serde_json::from_str(&body_text) {
             Ok(j) => j,
             Err(e) => {
-                log::warn!("[Zvuk API] Failed to parse cookieAPI response (WAF?): {}", e);
-                return Err(AppError::Unauthorized);
+                log::warn!("[Zvuk API] Failed to parse cookieAPI response: {}", e);
+                Self::stream_debug_log(&format!("[Auth] Failed to parse cookieAPI JSON: {}", e));
+                return Err(AppError::Internal(format!(
+                    "Invalid cookieAPI response: {}",
+                    e
+                )));
             }
         };
 
-        let new_access_token = json
-            .get("auth")
-            .or_else(|| json.get("access_token"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Internal("No auth token returned by cookieAPI".into()))?
-            .to_string();
+        let non_empty_field = |key: &str| {
+            json.get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
 
-        let new_refresh_token = json
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or(session.refresh_token);
+        let new_access_token = non_empty_field("auth")
+            .or_else(|| non_empty_field("access_token"))
+            .or_else(|| non_empty_field("token"))
+            .ok_or_else(|| {
+                let keys: Vec<&str> = json
+                    .as_object()
+                    .map(|obj| obj.keys().map(|k| k.as_str()).collect())
+                    .unwrap_or_default();
+                Self::stream_debug_log(&format!(
+                    "[Auth] cookieAPI response missing access token (keys={:?})",
+                    keys
+                ));
+                AppError::Internal("No auth token returned by cookieAPI".into())
+            })?;
 
-        let new_device_id = json
-            .get("device_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or(session.device_id);
-
-        let new_at = json
-            .get("AT")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let new_rt = json
-            .get("RT")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or(session.rt);
+        let new_refresh_token = non_empty_field("refresh_token").or(session.refresh_token);
+        let new_device_id = non_empty_field("device_id").or(session.device_id);
+        let new_at = non_empty_field("AT").or(session.at);
+        let new_rt = non_empty_field("RT").or(session.rt);
 
         let new_session = AuthSession {
             access_token: new_access_token.clone(),
@@ -374,7 +404,12 @@ impl ZvukApiClient {
         };
 
         self.set_session(new_session.clone()).await;
-        let _ = token_manager::store_session(&new_session);
+        if let Err(e) = token_manager::store_session(&new_session) {
+            log::error!("[Zvuk API] Failed to persist refreshed session: {}", e);
+            Self::stream_debug_log(&format!("[Auth] Failed to persist refreshed session: {}", e));
+        } else {
+            Self::stream_debug_log("[Auth] Token refreshed and persisted successfully");
+        }
 
         log::info!(
             "[Zvuk API] Token refreshed successfully: {}...",
@@ -483,6 +518,10 @@ impl ZvukApiClient {
         operation_name: Option<&str>,
     ) -> Result<Value, AppError> {
         let headers = self.auth_headers().await?;
+        let used_token = headers
+            .get("x-auth-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         let mut payload = serde_json::json!({
             "query": query,
             "variables": variables,
@@ -502,21 +541,29 @@ impl ZvukApiClient {
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             log::warn!("[GraphQL] 401 Unauthorized for query. Attempting silent session refresh...");
-            if self.refresh_session().await.is_ok() {
-                let retry_headers = self.auth_headers().await?;
-                let retry_res = self
-                    .http
-                    .post(GRAPHQL_URL)
-                    .headers(retry_headers)
-                    .json(&payload)
-                    .send()
-                    .await?;
-                if retry_res.status().is_success() {
+            match self.refresh_session_for_token(used_token.as_deref()).await {
+                Ok(_) => {
+                    let retry_headers = self.auth_headers().await?;
+                    let retry_res = self
+                        .http
+                        .post(GRAPHQL_URL)
+                        .headers(retry_headers)
+                        .json(&payload)
+                        .send()
+                        .await?;
+                    let retry_status = retry_res.status();
                     let body_text = retry_res.text().await.unwrap_or_default();
-                    let json: Value = serde_json::from_str(&body_text)?;
-                    let data = json.get("data").cloned().unwrap_or(Value::Null);
-                    return Ok(data);
+                    if is_vpn_or_waf_blocked(retry_status, &body_text) {
+                        return Err(AppError::VpnBlocked);
+                    }
+                    if retry_status.is_success() {
+                        let json: Value = serde_json::from_str(&body_text)?;
+                        let data = json.get("data").cloned().unwrap_or(Value::Null);
+                        return Ok(data);
+                    }
                 }
+                Err(AppError::VpnBlocked) => return Err(AppError::VpnBlocked),
+                Err(_) => {}
             }
             return Err(AppError::Unauthorized);
         }
@@ -1198,12 +1245,31 @@ impl ZvukApiClient {
         Self::stream_debug_log(&format!("fetch_audio_key: requesting key from {} with salt={}", url, salt));
         
         let mut headers = self.auth_headers().await?;
+        let used_token = headers
+            .get("x-auth-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         if let Ok(hv) = HeaderValue::from_str(&salt) {
             headers.insert("X-Encrypted-Key", hv);
         }
 
         Self::stream_debug_log(&format!("fetch_audio_key: target URL {}", url));
-        let res = self.http.get(url).headers(headers).send().await?;
+        let mut res = self.http.get(url).headers(headers).send().await?;
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            Self::stream_debug_log("fetch_audio_key: 401 Unauthorized, attempting silent refresh...");
+            if self
+                .refresh_session_for_token(used_token.as_deref())
+                .await
+                .is_ok()
+            {
+                let mut retry_headers = self.auth_headers().await?;
+                if let Ok(hv) = HeaderValue::from_str(&salt) {
+                    retry_headers.insert("X-Encrypted-Key", hv);
+                }
+                res = self.http.get(url).headers(retry_headers).send().await?;
+            }
+        }
+
         let status = res.status();
         Self::stream_debug_log(&format!("fetch_audio_key: HTTP status {}", status));
         if status.is_success() {

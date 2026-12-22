@@ -200,14 +200,33 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
 }
 
 export default function App() {
-  const { isLoading, isAuthenticated, isGuest, showLoginModal, checkAuth, closeLoginModal } = useAuthStore();
+  const { isLoading, isAuthenticated, isGuest, sessionCheckFailed, showLoginModal, checkAuth, closeLoginModal } = useAuthStore();
   const [showSplash, setShowSplash] = useState(true);
   const [isAppRevealed, setIsAppRevealed] = useState(false);
   const [splashKey, setSplashKey] = useState(0);
+  const lastAutoRetryRef = useRef(0);
 
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
+
+  useEffect(() => {
+    if (!sessionCheckFailed || isAuthenticated) return;
+
+    const retryIfAllowed = () => {
+      const now = Date.now();
+      if (now - lastAutoRetryRef.current < 4000) return;
+      lastAutoRetryRef.current = now;
+      checkAuth();
+    };
+
+    window.addEventListener('online', retryIfAllowed);
+    window.addEventListener('focus', retryIfAllowed);
+    return () => {
+      window.removeEventListener('online', retryIfAllowed);
+      window.removeEventListener('focus', retryIfAllowed);
+    };
+  }, [sessionCheckFailed, isAuthenticated, checkAuth]);
 
   useEffect(() => {
     return initWindowFreezeListeners();

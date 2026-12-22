@@ -7,7 +7,7 @@ import { isMacOS } from '../../../lib/platform';
 export function LoginPage() {
   const [showManualToken, setShowManualToken] = useState(false);
   const [token, setToken] = useState('');
-  const { login, startSberIdLogin, isLoading, isSberIdOpening, error, clearError, showLoginModal } = useAuthStore();
+  const { login, checkAuth, startSberIdLogin, isLoading, isSberIdOpening, sessionCheckFailed, error, clearError, showLoginModal } = useAuthStore();
 
   const handleMinimize = async () => {
     try {
@@ -210,7 +210,18 @@ export function LoginPage() {
 
         {error && (
           <div className="login-page__error" style={{ textAlign: 'center', marginTop: '8px', marginBottom: '8px' }}>
-            {error}
+            <div>{error}</div>
+            {sessionCheckFailed && (
+              <button
+                type="button"
+                className="btn btn--secondary w-full"
+                style={{ marginTop: '10px', height: '38px', fontSize: '13px' }}
+                disabled={isLoading}
+                onClick={checkAuth}
+              >
+                {isLoading ? 'Проверяем сохранённую сессию...' : 'Повторить вход с сохранённой сессией'}
+              </button>
+            )}
           </div>
         )}
 

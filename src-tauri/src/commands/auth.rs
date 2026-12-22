@@ -42,8 +42,21 @@ pub async fn login_with_session(
                 return Err(AppError::Unauthorized);
             }
 
-            // Store full session securely in OS credential manager
+            // Store full session securely in OS credential manager / app-support storage
             token_manager::store_session(&session)?;
+            crate::api_client::ZvukApiClient::stream_debug_log(&format!(
+                "[Auth] Session saved: has_refresh_token={}, has_device_id={}, has_at={}, has_rt={}",
+                session
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                session
+                    .device_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                session.at.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                session.rt.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            ));
 
             // Cache the user profile
             let mut user = state.current_user.lock().unwrap();
@@ -530,53 +543,142 @@ pub async fn open_browser_login(app: AppHandle) -> Result<(), AppError> {
     Ok(())
 }
 
+async fn get_profile_with_transient_retry(
+    api_client: &crate::api_client::ZvukApiClient,
+) -> Result<UserProfile, AppError> {
+    match api_client.get_profile().await {
+        Err(AppError::Http(_)) => {
+            // Brief retry helps when waking from sleep while Wi-Fi reconnects
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            api_client.get_profile().await
+        }
+        other => other,
+    }
+}
+
+fn cache_and_return_profile(
+    state: &State<'_, AppState>,
+    profile: UserProfile,
+) -> Result<Option<UserProfile>, AppError> {
+    let mut user = state.current_user.lock().unwrap();
+    *user = Some(profile.clone());
+    Ok(Some(profile))
+}
+
+fn clear_invalid_session_sync(state: &State<'_, AppState>) {
+    let mut user = state.current_user.lock().unwrap();
+    *user = None;
+}
+
 /// Check if we have a stored session/token and validate it.
 /// If expired, silently refreshes using the stored refresh_token.
+/// Transient network, VPN/WAF, or 5xx errors preserve stored credentials instead of logging out.
 #[tauri::command]
 pub async fn check_auth_status(
     state: State<'_, AppState>,
 ) -> Result<Option<UserProfile>, AppError> {
-    match token_manager::get_session() {
-        Ok(session) => {
-            state.api_client.set_session(session.clone()).await;
+    let session = match token_manager::get_session() {
+        Ok(session) => session,
+        Err(AppError::TokenNotFound) => return Ok(None),
+        Err(e) => {
+            log::warn!("[Auth] Failed to read stored session without deleting it: {}", e);
+            crate::api_client::ZvukApiClient::stream_debug_log(&format!(
+                "[Auth] Stored session read error (kept intact): {}",
+                e
+            ));
+            return Err(e);
+        }
+    };
 
-            match state.api_client.get_profile().await {
-                Ok(profile) => {
-                    if profile.is_anonymous {
-                        log::warn!("Stored token belongs to an anonymous user, discarding from credentials store.");
-                        state.api_client.clear_token().await;
-                        let _ = token_manager::delete_token();
-                        return Ok(None);
+    state.api_client.set_session(session.clone()).await;
+
+    let is_token_rejected = match get_profile_with_transient_retry(&state.api_client).await {
+        Ok(profile) if !profile.is_anonymous => {
+            crate::api_client::ZvukApiClient::stream_debug_log(
+                "[Auth] Startup session validated cleanly",
+            );
+            return cache_and_return_profile(&state, profile);
+        }
+        Ok(_) => {
+            log::warn!("[Auth] Stored access token resolved to anonymous profile; checking refresh.");
+            true
+        }
+        Err(AppError::Unauthorized) => true,
+        Err(e) => {
+            log::warn!(
+                "[Auth] Transient/blocked error during session check; preserving stored session: {}",
+                e
+            );
+            crate::api_client::ZvukApiClient::stream_debug_log(&format!(
+                "[Auth] Session validation deferred (transient error, credentials kept): {}",
+                e
+            ));
+            return Err(e);
+        }
+    };
+
+    if is_token_rejected {
+        let has_refresh = session
+            .refresh_token
+            .as_deref()
+            .is_some_and(|rt| !rt.trim().is_empty());
+
+        if has_refresh {
+            log::info!("[Auth] Stored access token invalid or expired. Attempting silent session refresh...");
+            crate::api_client::ZvukApiClient::stream_debug_log(
+                "[Auth] Access token expired/anonymous; attempting refresh_session",
+            );
+            match state.api_client.refresh_session().await {
+                Ok(_) => match get_profile_with_transient_retry(&state.api_client).await {
+                    Ok(profile) if !profile.is_anonymous => {
+                        log::info!(
+                            "[Auth] Silent session refresh succeeded for user: {:?}",
+                            profile.username
+                        );
+                        return cache_and_return_profile(&state, profile);
                     }
-                    let mut user = state.current_user.lock().unwrap();
-                    *user = Some(profile.clone());
-                    Ok(Some(profile))
+                    Ok(_) | Err(AppError::Unauthorized) => {
+                        log::warn!("[Auth] Profile remained unauthorized/anonymous after refresh; clearing session.");
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "[Auth] Post-refresh profile fetch hit transient error; keeping refreshed session: {}",
+                            e
+                        );
+                        return Err(e);
+                    }
+                },
+                Err(AppError::Unauthorized) => {
+                    log::warn!("[Auth] Refresh token rejected by server; clearing stored session.");
+                    crate::api_client::ZvukApiClient::stream_debug_log(
+                        "[Auth] Refresh rejected (Unauthorized); clearing stored session",
+                    );
                 }
-                Err(_) => {
-                    // Stored access_token might be expired; attempt silent refresh with refresh_token!
-                    if session.refresh_token.is_some() {
-                        log::info!("[Auth] Stored token invalid or expired. Attempting silent session refresh...");
-                        if state.api_client.refresh_session().await.is_ok() {
-                            if let Ok(profile) = state.api_client.get_profile().await {
-                                if !profile.is_anonymous {
-                                    let mut user = state.current_user.lock().unwrap();
-                                    *user = Some(profile.clone());
-                                    log::info!("[Auth] Silent session refresh succeeded for user: {:?}", profile.username);
-                                    return Ok(Some(profile));
-                                }
-                            }
-                        }
-                    }
-
-                    state.api_client.clear_token().await;
-                    token_manager::delete_token()?;
-                    Ok(None)
+                Err(e) => {
+                    log::warn!(
+                        "[Auth] Refresh hit transient/VPN error; keeping stored session: {}",
+                        e
+                    );
+                    crate::api_client::ZvukApiClient::stream_debug_log(&format!(
+                        "[Auth] Refresh deferred (transient error, credentials kept): {}",
+                        e
+                    ));
+                    return Err(e);
                 }
             }
+        } else {
+            log::warn!("[Auth] Access token invalid/anonymous and no refresh_token stored; clearing session.");
+            crate::api_client::ZvukApiClient::stream_debug_log(
+                "[Auth] Access token invalid and no refresh_token available; clearing session",
+            );
         }
-        Err(AppError::TokenNotFound) => Ok(None),
-        Err(e) => Err(e),
+
+        state.api_client.clear_token().await;
+        clear_invalid_session_sync(&state);
+        token_manager::delete_token()?;
     }
+
+    Ok(None)
 }
 
 /// Logout — clear token from memory and credential store.
