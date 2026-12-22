@@ -316,7 +316,12 @@ export function useAudioPlayer() {
             resumeAudioContext();
             audio
               .play()
-              .then(markIncomingPlaying)
+              .then(() => {
+                markIncomingPlaying();
+                logPlaybackDebug(
+                  `HLS play started: id=${usePlayerStore.getState().currentTrack?.id} vol=${audio.volume.toFixed(2)} muted=${audio.muted}`
+                );
+              })
               .catch((err) => {
                 console.warn('[Audio Player] Play error:', err);
                 logPlaybackDebug(`HLS play() rejected: ${err?.name || ''} ${err?.message || err}`);
@@ -342,7 +347,12 @@ export function useAudioPlayer() {
         resumeAudioContext();
         audio
           .play()
-          .then(markIncomingPlaying)
+          .then(() => {
+            markIncomingPlaying();
+            logPlaybackDebug(
+              `Direct play started: id=${usePlayerStore.getState().currentTrack?.id} vol=${audio.volume.toFixed(2)} muted=${audio.muted}`
+            );
+          })
           .catch((err) => {
             console.warn('[Audio Player] Play error:', err);
             logPlaybackDebug(`Direct play() rejected: ${err?.name || ''} ${err?.message || err}`);
@@ -738,13 +748,20 @@ export function useAudioPlayer() {
             } catch {}
           }
         }
-        audio.play().catch((err) => {
-          console.warn('[Audio Player] Play toggle error:', err);
-          logPlaybackDebug(`Play toggle rejected: ${err?.name || ''} ${err?.message || err}`);
-          if (err?.name !== 'AbortError') {
-            showToast('Не удалось запустить воспроизведение', 'error');
-          }
-        });
+        audio
+          .play()
+          .then(() => {
+            logPlaybackDebug(
+              `Resume play started: id=${currentTrack?.id} vol=${audio.volume.toFixed(2)} muted=${audio.muted}`
+            );
+          })
+          .catch((err) => {
+            console.warn('[Audio Player] Play toggle error:', err);
+            logPlaybackDebug(`Play toggle rejected: ${err?.name || ''} ${err?.message || err}`);
+            if (err?.name !== 'AbortError') {
+              showToast('Не удалось запустить воспроизведение', 'error');
+            }
+          });
       } else if (currentTrack && loadingTrackIdRef.current !== currentTrack.id) {
         const preferredQuality = usePlayerStore.getState().quality;
         const currentProgress = usePlayerStore.getState().progress || 0;

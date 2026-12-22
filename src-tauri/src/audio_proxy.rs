@@ -146,7 +146,7 @@ impl AudioProxy {
             let resp = "HTTP/1.1 204 No Content\r\n\
 Access-Control-Allow-Origin: *\r\n\
 Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
+Access-Control-Allow-Headers: Range, Content-Type, Accept, Origin, Authorization, X-Requested-With\r\n\
 Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n\
 Connection: close\r\n\r\n";
             socket.write_all(resp.as_bytes()).await?;
