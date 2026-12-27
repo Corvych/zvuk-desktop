@@ -411,10 +411,10 @@ a:hover {
   left: 0;
   right: 0;
   height: 1100px;
-  background: radial-gradient(ellipse 90% 70% at 50% 8%,
-      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.20) 0%,
-      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.10) 40%,
-      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.03) 72%,
+  background: radial-gradient(ellipse 96% 74% at 50% 8%,
+      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.26) 0%,
+      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.13) 42%,
+      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.04) 74%,
       transparent 100%);
   transform: scale(calc(1 + var(--audio-bass, 0) * 0.15));
   opacity: calc(0.65 + var(--audio-energy, 0) * 0.35);

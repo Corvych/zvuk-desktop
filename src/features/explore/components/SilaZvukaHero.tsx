@@ -341,17 +341,16 @@ export function SilaZvukaHero() {
         const sw = Math.max(1, Math.min(aurora.width - sx, br.width * scaleX));
         const sh = Math.max(1, Math.min(aurora.height - sy, br.height * scaleY));
 
-        // Ambient emerald base matching .app-backdrop-aurora__layer1 + .stream-stage__glow-layer1
-        // so troughs in the WebGL aurora never turn pure black
+        // Ambient mood base matching .app-backdrop-aurora__layer1 so troughs stay smooth in any palette
         const moodRgb =
           getComputedStyle(stageRef.current || document.documentElement)
             .getPropertyValue('--wave-mood-rgb')
             .trim() || '112, 220, 85';
         const grad = ctx.createRadialGradient(w * 0.45, h * 0.4, 4, w * 0.5, h * 0.5, Math.max(w, h) * 0.85);
-        grad.addColorStop(0, `rgba(${moodRgb}, 0.32)`);
+        grad.addColorStop(0, `rgba(${moodRgb}, 0.34)`);
         grad.addColorStop(0.55, `rgba(${moodRgb}, 0.16)`);
-        grad.addColorStop(1, '#0c1810');
-        ctx.fillStyle = '#0c1810';
+        grad.addColorStop(1, 'rgba(10, 10, 16, 0.96)');
+        ctx.fillStyle = '#0a0a10';
         ctx.fillRect(0, 0, w, h);
         ctx.fillStyle = grad;
         ctx.fillRect(0, 0, w, h);
