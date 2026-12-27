@@ -117,8 +117,10 @@ fn ensure_device_watcher() {}
 
 pub struct OutputShared {
     pub volume_bits: AtomicU32,
+    pub fade_gain_bits: AtomicU32,
     pub muted: AtomicBool,
     pub paused: AtomicBool,
+    pub telemetry_active: AtomicBool,
     pub eof_pushed: AtomicBool,
     pub playback_ended: AtomicBool,
     pub frames_played: AtomicU64,
@@ -132,8 +134,10 @@ impl OutputShared {
     pub fn new(volume: f32, muted: bool) -> Arc<Self> {
         Arc::new(Self {
             volume_bits: AtomicU32::new(volume.to_bits()),
+            fade_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(muted),
             paused: AtomicBool::new(false),
+            telemetry_active: AtomicBool::new(true),
             eof_pushed: AtomicBool::new(false),
             playback_ended: AtomicBool::new(false),
             frames_played: AtomicU64::new(0),
@@ -389,10 +393,11 @@ fn fill_audio_callback(
         return;
     }
 
+    let fade_gain = f32::from_bits(shared.fade_gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
     let vol = if shared.muted.load(Ordering::Relaxed) {
         0.0
     } else {
-        f32::from_bits(shared.volume_bits.load(Ordering::Relaxed))
+        f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)) * fade_gain
     };
 
     let frames = data.len() / out_channels;

@@ -9,16 +9,25 @@ pub fn native_audio_play(
     volume: f32,
     muted: bool,
     start_paused: bool,
+    crossfade_ms: Option<u64>,
     state: State<'_, AppState>,
 ) {
-    state.audio_engine.play(
+    state.audio_engine.play_with_crossfade(
         url,
         quality,
         volume,
         muted,
         start_paused,
+        crossfade_ms.unwrap_or(0),
         state.api_client.clone(),
     );
+}
+
+#[tauri::command]
+pub fn native_audio_prefetch(url: String, quality: String, state: State<'_, AppState>) {
+    state
+        .audio_engine
+        .prefetch(url, quality, state.api_client.clone());
 }
 
 #[tauri::command]

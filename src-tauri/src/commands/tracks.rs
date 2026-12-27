@@ -56,9 +56,33 @@ pub async fn get_artist_releases(
 pub async fn get_stream_url(
     id: i64,
     quality: String,
+    force_refresh: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<StreamInfo, AppError> {
-    state.api_client.get_stream_url(id, &quality).await
+    state
+        .api_client
+        .get_stream_url_with_refresh(id, &quality, force_refresh.unwrap_or(false))
+        .await
+}
+
+/// Prefetch and warm stream URL cache in background before track end.
+#[tauri::command]
+pub async fn prefetch_stream_url(
+    id: i64,
+    quality: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let info = state.api_client.prefetch_stream_url(id, &quality).await?;
+    state
+        .audio_engine
+        .prefetch(info.url, quality, state.api_client.clone());
+    Ok(())
+}
+
+/// Enable or release macOS user-idle sleep prevention while audio plays.
+#[tauri::command]
+pub fn set_playback_power_assertion(active: bool) -> bool {
+    crate::power_assertion::set_playback_active(active)
 }
 
 /// Probe exact stream codec/bitrate/sample rate metadata in the background.

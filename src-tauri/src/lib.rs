@@ -7,6 +7,7 @@ mod commands;
 mod discord_rpc;
 mod error;
 mod models;
+mod power_assertion;
 mod sbercast;
 mod state;
 mod token_manager;
@@ -225,7 +226,9 @@ pub fn run() {
             commands::tracks::get_artist,
             commands::tracks::get_artist_releases,
             commands::tracks::get_stream_url,
+            commands::tracks::prefetch_stream_url,
             commands::tracks::probe_stream_url,
+            commands::tracks::set_playback_power_assertion,
             commands::tracks::get_lyrics,
             commands::tracks::fetch_audio_key,
             commands::tracks::fetch_proxy,
@@ -286,6 +289,7 @@ pub fn run() {
             commands::updater::download_and_install_update,
             // Native Audio Engine (Experimental + DSEE HX)
             commands::audio::native_audio_play,
+            commands::audio::native_audio_prefetch,
             commands::audio::native_audio_pause,
             commands::audio::native_audio_resume,
             commands::audio::native_audio_stop,

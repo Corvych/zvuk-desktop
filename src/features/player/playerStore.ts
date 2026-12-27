@@ -5,13 +5,17 @@ import {
   getArtistRadio,
   getTrackRadio,
   getLikedTracks,
+  getLikedTrackIds,
   getTracksByIds,
   getPlaylist,
+  getAlbum,
   type Track,
   type StreamInfo,
+  type Playlist,
   type PersonalWaveContentInput,
   type PersonalWaveOptions,
 } from '../../api';
+import { showToast } from '../../components/Toast';
 import { useDislikesStore } from '../dislikes/dislikesStore';
 
 function isTrackHidden(t: Track): boolean {
@@ -180,6 +184,21 @@ export function beginPlayIntent(): number {
 
 export function isPlayIntentCurrent(intentId: number): boolean {
   return intentId === playIntentGeneration;
+}
+
+export function shuffleArrayFisherYates<T>(items: readonly T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function orderTracksByIds(tracks: Track[], ids: readonly string[]): Track[] {
+  const byId = new Map(tracks.map((t) => [String(t.id), t]));
+  const ordered = ids.map((id) => byId.get(id)).filter((t): t is Track => Boolean(t));
+  return ordered.length > 0 ? ordered : tracks;
 }
 
 function findNextSequentialIndex(
@@ -387,7 +406,48 @@ export const usePlayerStore = create<PlayerState>()(
 
         activeQueueFetchPromise = (async () => {
           try {
+            const loadBatchByIds = async (allTrackIds: string[]) => {
+              const currentOffset = queueContext.offset ?? get().queue.length;
+              const nextSlice = allTrackIds.slice(currentOffset, currentOffset + 50);
+              if (nextSlice.length === 0) {
+                set((state) => ({
+                  queueContext: state.queueContext ? { ...state.queueContext, hasNext: false } : null,
+                }));
+                return false;
+              }
+              const res = await getTracksByIds(nextSlice);
+              if (activeFetchContextId !== thisFetchContextId) return false;
+
+              if (res && res.length > 0) {
+                const orderedRes = orderTracksByIds(res, nextSlice);
+                const freshQueue = get().queue;
+                const existingIds = new Set(freshQueue.map((t) => String(t.id)));
+                const newTracks = orderedRes.filter((t) => !existingIds.has(String(t.id)));
+                const nextQueue = [...freshQueue, ...newTracks];
+                const nextOffset = currentOffset + nextSlice.length;
+                const hasNext = nextOffset < allTrackIds.length;
+                set((state) => ({
+                  queue: nextQueue,
+                  queueContext: state.queueContext
+                    ? {
+                        ...state.queueContext,
+                        offset: nextOffset,
+                        hasNext,
+                        allTrackIds,
+                        total: state.queueContext.total ?? allTrackIds.length,
+                      }
+                    : null,
+                }));
+                return newTracks.length > 0;
+              }
+              return false;
+            };
+
             if (queueContext.type === 'favourites') {
+              if (queueContext.allTrackIds && queueContext.allTrackIds.length > 0) {
+                return await loadBatchByIds(queueContext.allTrackIds.map(String));
+              }
+
               const currentOffset = queueContext.offset ?? get().queue.length;
               const res = await getLikedTracks(currentOffset, 50);
               if (activeFetchContextId !== thisFetchContextId) return false;
@@ -440,38 +500,7 @@ export const usePlayerStore = create<PlayerState>()(
               }
 
               if (allTrackIds && allTrackIds.length > 0) {
-                const currentOffset = queueContext.offset ?? get().queue.length;
-                const nextSlice = allTrackIds.slice(currentOffset, currentOffset + 50);
-                if (nextSlice.length > 0) {
-                  const res = await getTracksByIds(nextSlice);
-                  if (activeFetchContextId !== thisFetchContextId) return false;
-
-                  if (res && res.length > 0) {
-                    const freshQueue = get().queue;
-                    const existingIds = new Set(freshQueue.map((t) => String(t.id)));
-                    const newTracks = res.filter((t) => !existingIds.has(String(t.id)));
-                    const nextQueue = [...freshQueue, ...newTracks];
-                    const nextOffset = currentOffset + nextSlice.length;
-                    const hasNext = nextOffset < allTrackIds.length;
-                    set((state) => ({
-                      queue: nextQueue,
-                      queueContext: state.queueContext
-                        ? {
-                            ...state.queueContext,
-                            offset: nextOffset,
-                            hasNext,
-                            allTrackIds,
-                          }
-                        : null,
-                    }));
-                    return newTracks.length > 0;
-                  }
-                } else {
-                  set((state) => ({
-                    queueContext: state.queueContext ? { ...state.queueContext, hasNext: false } : null,
-                  }));
-                  return false;
-                }
+                return await loadBatchByIds(allTrackIds.map(String));
               }
             }
             return false;
@@ -1144,4 +1173,193 @@ export const usePlayerStore = create<PlayerState>()(
     }
   )
 );
+
+export type CollectionPlayResult = 'started' | 'empty' | 'cancelled' | 'error';
+
+export async function playPlaylistById(
+  id: number | string,
+  options?: {
+    shuffle?: boolean;
+    prefetchedPlaylist?: Playlist | null;
+    silent?: boolean;
+  }
+): Promise<CollectionPlayResult> {
+  const intent = beginPlayIntent();
+  const shuffle = Boolean(options?.shuffle);
+  try {
+    const pre = options?.prefetchedPlaylist;
+    const hasAllPrefetchedTracks =
+      Boolean(pre?.tracks && pre.tracks.length > 0) &&
+      (!shuffle || !pre?.track_ids || pre.track_ids.length <= (pre.tracks?.length ?? 0));
+    const full = hasAllPrefetchedTracks && pre ? pre : await getPlaylist(Number(id));
+    if (!isPlayIntentCurrent(intent)) return 'cancelled';
+
+    const allIds = full?.track_ids?.map(String) ?? [];
+    if (shuffle && allIds.length > (full?.tracks?.length ?? 0)) {
+      const shuffledIds = shuffleArrayFisherYates(allIds);
+      const firstSlice = shuffledIds.slice(0, 50);
+      const rawTracks = await getTracksByIds(firstSlice);
+      if (!isPlayIntentCurrent(intent)) return 'cancelled';
+      const firstTracks = orderTracksByIds(rawTracks || [], firstSlice);
+      if (firstTracks.length > 0) {
+        usePlayerStore.getState().setQueue(firstTracks, 0, {
+          type: 'playlist',
+          id: String(full.id),
+          offset: firstSlice.length,
+          hasNext: shuffledIds.length > firstSlice.length,
+          total: shuffledIds.length,
+          allTrackIds: shuffledIds,
+        });
+        return 'started';
+      }
+    }
+
+    if (full?.tracks && full.tracks.length > 0) {
+      const queueTracks = shuffle ? shuffleArrayFisherYates(full.tracks) : full.tracks;
+      usePlayerStore.getState().setQueue(queueTracks, 0, {
+        type: 'playlist',
+        id: String(full.id),
+        offset: full.tracks.length,
+        total: full.track_ids?.length ?? full.track_count ?? full.tracks.length,
+        hasNext: !shuffle && (full.track_ids?.length ?? 0) > full.tracks.length,
+        allTrackIds: full.track_ids ? full.track_ids.map(String) : undefined,
+      });
+      return 'started';
+    }
+
+    if (!options?.silent) {
+      showToast('В плейлисте нет доступных треков', 'info');
+    }
+    return 'empty';
+  } catch (err) {
+    if (!isPlayIntentCurrent(intent)) return 'cancelled';
+    console.error('[playerStore] Failed to play playlist:', err);
+    if (!options?.silent) {
+      showToast('Не удалось загрузить плейлист', 'error');
+    }
+    return 'error';
+  }
+}
+
+export async function playAlbumById(
+  id: number | string,
+  options?: {
+    shuffle?: boolean;
+    prefetchedTracks?: Track[] | null;
+    emptyMessage?: string;
+    errorMessage?: string;
+    silent?: boolean;
+  }
+): Promise<CollectionPlayResult> {
+  const intent = beginPlayIntent();
+  const shuffle = Boolean(options?.shuffle);
+  try {
+    let tracks =
+      options?.prefetchedTracks && options.prefetchedTracks.length > 0
+        ? options.prefetchedTracks
+        : null;
+    if (!tracks) {
+      const full = await getAlbum(Number(id));
+      if (!isPlayIntentCurrent(intent)) return 'cancelled';
+      tracks = full?.tracks ?? null;
+    }
+
+    if (tracks && tracks.length > 0) {
+      const finalTracks = shuffle ? shuffleArrayFisherYates(tracks) : tracks;
+      usePlayerStore.getState().setQueue(finalTracks, 0);
+      return 'started';
+    }
+
+    if (!options?.silent) {
+      showToast(options?.emptyMessage ?? 'В релизе нет доступных треков', 'info');
+    }
+    return 'empty';
+  } catch (err) {
+    if (!isPlayIntentCurrent(intent)) return 'cancelled';
+    console.error('[playerStore] Failed to play album:', err);
+    if (!options?.silent) {
+      showToast(options?.errorMessage ?? 'Не удалось загрузить релиз', 'error');
+    }
+    return 'error';
+  }
+}
+
+export async function playShuffledFavourites(options?: {
+  fallbackTracks?: Track[];
+  likedIds?: (string | number)[];
+  silent?: boolean;
+}): Promise<CollectionPlayResult> {
+  const intent = beginPlayIntent();
+  try {
+    let allIds =
+      options?.likedIds && options.likedIds.length > 0
+        ? options.likedIds.map(String)
+        : [];
+    if (allIds.length === 0) {
+      try {
+        const fetchedIds = await getLikedTrackIds();
+        if (!isPlayIntentCurrent(intent)) return 'cancelled';
+        if (fetchedIds && fetchedIds.length > 0) {
+          allIds = fetchedIds.map(String);
+        }
+      } catch (e) {
+        console.warn('[playerStore] Failed to fetch liked track ids, falling back:', e);
+      }
+    }
+
+    if (allIds.length > 0) {
+      const shuffledIds = shuffleArrayFisherYates(allIds);
+      const firstSlice = shuffledIds.slice(0, 50);
+      const rawTracks = await getTracksByIds(firstSlice);
+      if (!isPlayIntentCurrent(intent)) return 'cancelled';
+      const firstTracks = orderTracksByIds(rawTracks || [], firstSlice);
+      if (firstTracks.length > 0) {
+        usePlayerStore.getState().setQueue(firstTracks, 0, {
+          type: 'favourites',
+          offset: firstSlice.length,
+          hasNext: shuffledIds.length > firstSlice.length,
+          total: shuffledIds.length,
+          allTrackIds: shuffledIds,
+        });
+        return 'started';
+      }
+    }
+
+    if (options?.fallbackTracks && options.fallbackTracks.length > 0) {
+      const shuffled = shuffleArrayFisherYates(options.fallbackTracks);
+      usePlayerStore.getState().setQueue(shuffled, 0, {
+        type: 'favourites',
+        offset: shuffled.length,
+        hasNext: false,
+        total: shuffled.length,
+      });
+      return 'started';
+    }
+
+    const res = await getLikedTracks(0, 50);
+    if (!isPlayIntentCurrent(intent)) return 'cancelled';
+    if (res?.items && res.items.length > 0) {
+      const shuffled = shuffleArrayFisherYates(res.items);
+      usePlayerStore.getState().setQueue(shuffled, 0, {
+        type: 'favourites',
+        offset: 50,
+        hasNext: Boolean(res.has_next),
+        total: res.total,
+      });
+      return 'started';
+    }
+
+    if (!options?.silent) {
+      showToast('В избранном нет доступных треков', 'info');
+    }
+    return 'empty';
+  } catch (err) {
+    if (!isPlayIntentCurrent(intent)) return 'cancelled';
+    console.error('[playerStore] Failed to shuffle favourites:', err);
+    if (!options?.silent) {
+      showToast('Не удалось перемешать любимые треки', 'error');
+    }
+    return 'error';
+  }
+}
 

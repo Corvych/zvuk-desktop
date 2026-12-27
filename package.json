@@ -10,6 +10,7 @@
     "tauri": "tauri",
     "type-check": "tsc --noEmit",
     "version:set": "node scripts/set-version.mjs",
+    "mac:install": "node scripts/mac-install.mjs",
     "ext:dev": "npm --prefix extension run dev",
     "ext:build": "npm --prefix extension run build",
     "ext:build:firefox": "npm --prefix extension run build:firefox",

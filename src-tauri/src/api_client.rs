@@ -3,8 +3,18 @@ use crate::models::*;
 use crate::token_manager;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+const STREAM_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const MAX_STREAM_LOG_BYTES: u64 = 1_048_576;
+
+#[derive(Clone)]
+struct CachedStreamEntry {
+    info: StreamInfo,
+    fetched_at: std::time::Instant,
+}
 
 const GRAPHQL_URL: &str = "https://zvuk.com/api/v1/graphql";
 const TINY_API_URL: &str = "https://zvuk.com/api/v2/tiny";
@@ -206,6 +216,8 @@ pub struct ZvukApiClient {
     token: Arc<RwLock<Option<String>>>,
     session: Arc<RwLock<Option<AuthSession>>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    stream_cache: Arc<RwLock<HashMap<(i64, String), CachedStreamEntry>>>,
+    key_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
     #[cfg(target_os = "macos")]
     audio_proxy: crate::audio_proxy::AudioProxy,
 }
@@ -229,6 +241,8 @@ impl ZvukApiClient {
             token: Arc::new(RwLock::new(None)),
             session: Arc::new(RwLock::new(None)),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            stream_cache: Arc::new(RwLock::new(HashMap::new())),
+            key_cache: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(target_os = "macos")]
             audio_proxy,
         }
@@ -272,6 +286,8 @@ impl ZvukApiClient {
         *guard = None;
         let mut s_guard = self.session.write().await;
         *s_guard = None;
+        self.stream_cache.write().await.clear();
+        self.key_cache.write().await.clear();
     }
 
     /// Check if we have an active token set.
@@ -754,6 +770,25 @@ impl ZvukApiClient {
 
     // ─── Audio Stream ───────────────────────────────────────────────────
 
+    fn append_rotating_log_line(log_path: &std::path::Path, msg: &str, max_bytes: u64) {
+        if let Ok(meta) = std::fs::metadata(log_path) {
+            if meta.len() >= max_bytes {
+                let mut rotated_os = log_path.as_os_str().to_os_string();
+                rotated_os.push(".1");
+                let rotated_path = std::path::PathBuf::from(rotated_os);
+                let _ = std::fs::rename(log_path, rotated_path);
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "[STREAM_DEBUG] {}", msg);
+        }
+    }
+
     pub fn stream_debug_log(msg: &str) {
         #[cfg(target_os = "macos")]
         let log_path = std::env::var_os("HOME")
@@ -769,14 +804,7 @@ impl ZvukApiClient {
         #[cfg(not(target_os = "macos"))]
         let log_path = std::path::PathBuf::from("stream_debug.log");
 
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "[STREAM_DEBUG] {}", msg);
-        }
+        Self::append_rotating_log_line(&log_path, msg, MAX_STREAM_LOG_BYTES);
         log::info!("[STREAM_DEBUG] {}", msg);
     }
 
@@ -1070,9 +1098,36 @@ impl ZvukApiClient {
         (codec, bitrate, sample_rate, bit_depth, channels)
     }
 
-    /// Resolves stream URL for playback via official GraphQL getStream.
+    /// Resolves stream URL for playback via official GraphQL getStream (with short-TTL cache).
+    #[allow(dead_code)]
     pub async fn get_stream_url(&self, id: i64, quality: &str) -> Result<StreamInfo, AppError> {
+        self.get_stream_url_with_refresh(id, quality, false).await
+    }
+
+    pub async fn prefetch_stream_url(&self, id: i64, quality: &str) -> Result<StreamInfo, AppError> {
+        self.get_stream_url_with_refresh(id, quality, false).await
+    }
+
+    pub async fn get_stream_url_with_refresh(
+        &self,
+        id: i64,
+        quality: &str,
+        force_refresh: bool,
+    ) -> Result<StreamInfo, AppError> {
         let q_lower = quality.to_lowercase();
+        let cache_key = (id, q_lower.clone());
+
+        if force_refresh {
+            self.stream_cache.write().await.remove(&cache_key);
+        } else {
+            let guard = self.stream_cache.read().await;
+            if let Some(entry) = guard.get(&cache_key) {
+                if entry.fetched_at.elapsed() < STREAM_CACHE_TTL {
+                    return Ok(entry.info.clone());
+                }
+            }
+        }
+
         Self::stream_debug_log(&format!("get_stream_url called: id={}, quality={}", id, quality));
 
         // Query official GraphQL getStream directly
@@ -1212,7 +1267,7 @@ impl ZvukApiClient {
                 #[cfg(not(target_os = "macos"))]
                 let final_url = resolved_url.to_string();
 
-                return Ok(StreamInfo {
+                let info = StreamInfo {
                     url: final_url,
                     quality: effective_quality,
                     codec,
@@ -1222,7 +1277,24 @@ impl ZvukApiClient {
                     sample_rate,
                     bit_depth,
                     channels,
-                });
+                };
+                {
+                    let mut cache = self.stream_cache.write().await;
+                    if cache.len() >= 256 {
+                        cache.retain(|_, v| v.fetched_at.elapsed() < STREAM_CACHE_TTL);
+                        if cache.len() >= 256 {
+                            cache.clear();
+                        }
+                    }
+                    cache.insert(
+                        cache_key,
+                        CachedStreamEntry {
+                            info: info.clone(),
+                            fetched_at: std::time::Instant::now(),
+                        },
+                    );
+                }
+                return Ok(info);
             }
         }
 
@@ -1313,6 +1385,13 @@ impl ZvukApiClient {
 
     /// Fetches and decrypts the 16-byte AES-128 decryption key for HLS streams via authenticated backend.
     pub async fn fetch_audio_key(&self, url: &str, encrypted_key: Option<&str>) -> Result<Vec<u8>, AppError> {
+        if encrypted_key.map(|s| s.trim().is_empty()).unwrap_or(true) {
+            let guard = self.key_cache.read().await;
+            if let Some(cached) = guard.get(url) {
+                return Ok(cached.clone());
+            }
+        }
+
         let salt = match encrypted_key {
             Some(s) if !s.trim().is_empty() => s.to_string(),
             _ => Self::generate_key_salt(),
@@ -1357,6 +1436,13 @@ impl ZvukApiClient {
                 "fetch_audio_key: successfully decrypted 16-byte key: {:02X?}",
                 decrypted_key.as_slice()
             ));
+            if decrypted_key.len() == 16 && encrypted_key.map(|s| s.trim().is_empty()).unwrap_or(true) {
+                let mut cache = self.key_cache.write().await;
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(url.to_string(), decrypted_key.clone());
+            }
             Ok(decrypted_key)
         } else {
             let body = res.text().await.unwrap_or_default();
@@ -5449,6 +5535,54 @@ mod tests {
             .expect("resolve redirect failed");
         println!("Resolved redirect to: {}", target);
         assert!(target.contains("zvuk.com/track/66595872"));
+    }
+
+    #[test]
+    fn test_append_rotating_log_rotates_past_limit() {
+        let dir = std::env::temp_dir().join(format!("zvuk_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("stream_debug.log");
+        let rotated_path = dir.join("stream_debug.log.1");
+
+        ZvukApiClient::append_rotating_log_line(&log_path, "first_entry_1234567890", 30);
+        assert!(log_path.exists());
+        assert!(!rotated_path.exists());
+
+        ZvukApiClient::append_rotating_log_line(&log_path, "second_entry_after_rotation", 30);
+        assert!(rotated_path.exists());
+        let active = std::fs::read_to_string(&log_path).unwrap();
+        let rotated = std::fs::read_to_string(&rotated_path).unwrap();
+        assert!(rotated.contains("first_entry_1234567890"));
+        assert!(active.contains("second_entry_after_rotation"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_stream_cache_ttl_and_clear_token() {
+        let client = ZvukApiClient::new();
+        client.stream_cache.write().await.insert(
+            (42, "flac".to_string()),
+            CachedStreamEntry {
+                info: StreamInfo {
+                    url: "https://cdn.example.com/42.m3u8".to_string(),
+                    quality: StreamQuality::Flac,
+                    codec: "FLAC".to_string(),
+                    bitrate: Some(900),
+                    is_drm: false,
+                    license_url: None,
+                    sample_rate: Some(44100),
+                    bit_depth: Some(16),
+                    channels: Some(2),
+                },
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+        let cached = client.get_stream_url(42, "flac").await.unwrap();
+        assert_eq!(cached.url, "https://cdn.example.com/42.m3u8");
+        client.clear_token().await;
+        assert!(client.stream_cache.read().await.is_empty());
     }
 }
 

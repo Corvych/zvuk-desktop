@@ -1,11 +1,15 @@
 import { useEffect, useState, useRef } from 'react';
-import { beginPlayIntent, isPlayIntentCurrent, usePlayerStore } from '../../player/playerStore';
+import {
+  beginPlayIntent,
+  isPlayIntentCurrent,
+  playAlbumById,
+  playPlaylistById,
+  usePlayerStore,
+} from '../../player/playerStore';
 import { useShallow } from 'zustand/react/shallow';
 import {
   getLikedTracks,
   getEditorialPlaylists,
-  getPlaylist,
-  getAlbum,
   getPersonalWave,
   getArtistRadio,
   getTrackRadio,
@@ -191,34 +195,33 @@ export function HomePage() {
 
   const handlePlayRecent = async (e: React.MouseEvent, item: RecentItem) => {
     e.stopPropagation();
+    if (item.itemType === 'Playlist') {
+      await playPlaylistById(item.id);
+      return;
+    }
+    if (item.itemType === 'Release') {
+      await playAlbumById(item.id);
+      return;
+    }
+    if (item.itemType === 'Podcast' || item.itemType === 'Book') {
+      await playAlbumById(item.id, {
+        emptyMessage: 'Выпуск недоступен для воспроизведения',
+        errorMessage: 'Не удалось запустить воспроизведение',
+      });
+      return;
+    }
+    if (item.itemType === 'FavoriteTracks') {
+      handlePlayLiked();
+      return;
+    }
+    if (item.itemType === 'Artist') {
+      navigate(`/artist/${item.id}`);
+      return;
+    }
+
     const intent = beginPlayIntent();
     try {
-      if (item.itemType === 'Playlist') {
-        const full = await getPlaylist(Number(item.id));
-        if (!isPlayIntentCurrent(intent)) return;
-        if (full?.tracks && full.tracks.length > 0) {
-          setQueue(full.tracks, 0, {
-            type: 'playlist',
-            id: String(full.id),
-            offset: full.tracks.length,
-            total: full.track_ids?.length ?? full.track_count ?? full.tracks.length,
-            hasNext: (full.track_ids?.length ?? 0) > full.tracks.length,
-            allTrackIds: full.track_ids ? full.track_ids.map(String) : undefined,
-          });
-        } else {
-          showToast('В плейлисте нет доступных треков', 'info');
-        }
-      } else if (item.itemType === 'Release') {
-        const full = await getAlbum(Number(item.id));
-        if (!isPlayIntentCurrent(intent)) return;
-        if (full?.tracks && full.tracks.length > 0) {
-          setQueue(full.tracks, 0);
-        } else {
-          showToast('В релизе нет доступных треков', 'info');
-        }
-      } else if (item.itemType === 'FavoriteTracks') {
-        handlePlayLiked();
-      } else if (item.itemType === 'PersonalWave') {
+      if (item.itemType === 'PersonalWave') {
         const tracks = await getPersonalWave(null, 15);
         if (!isPlayIntentCurrent(intent)) return;
         if (tracks && tracks.length > 0) {
@@ -226,8 +229,6 @@ export function HomePage() {
         } else {
           showToast('Не удалось загрузить треки волны', 'error');
         }
-      } else if (item.itemType === 'Artist') {
-        navigate(`/artist/${item.id}`);
       } else if (item.itemType === 'RadioArtist') {
         const targetId = item.artistId || item.id;
         const res = await getArtistRadio(targetId);
@@ -246,14 +247,6 @@ export function HomePage() {
         } else {
           showToast('Не удалось загрузить радио трека', 'error');
         }
-      } else if (item.itemType === 'Podcast' || item.itemType === 'Book') {
-        const full = await getAlbum(Number(item.id));
-        if (!isPlayIntentCurrent(intent)) return;
-        if (full?.tracks && full.tracks.length > 0) {
-          setQueue(full.tracks, 0);
-        } else {
-          showToast('Выпуск недоступен для воспроизведения', 'info');
-        }
       }
     } catch (err) {
       if (!isPlayIntentCurrent(intent)) return;
@@ -264,27 +257,7 @@ export function HomePage() {
 
   const handlePlayPlaylist = async (e: React.MouseEvent, playlist: Playlist) => {
     e.stopPropagation();
-    const intent = beginPlayIntent();
-    try {
-      const full = await getPlaylist(playlist.id);
-      if (!isPlayIntentCurrent(intent)) return;
-      if (full?.tracks && full.tracks.length > 0) {
-        setQueue(full.tracks, 0, {
-          type: 'playlist',
-          id: String(full.id),
-          offset: full.tracks.length,
-          total: full.track_ids?.length ?? full.track_count ?? full.tracks.length,
-          hasNext: (full.track_ids?.length ?? 0) > full.tracks.length,
-          allTrackIds: full.track_ids ? full.track_ids.map(String) : undefined,
-        });
-      } else {
-        showToast('В плейлисте нет доступных треков', 'info');
-      }
-    } catch (err) {
-      if (!isPlayIntentCurrent(intent)) return;
-      console.error('[HomePage] Failed to play playlist:', err);
-      showToast('Не удалось загрузить плейлист', 'error');
-    }
+    await playPlaylistById(playlist.id);
   };
 
   const handleRecommendationClick = (item: MusicRecommendationItem) => {
@@ -311,34 +284,26 @@ export function HomePage() {
 
   const handlePlayRecommendation = async (e: React.MouseEvent, item: MusicRecommendationItem) => {
     e.stopPropagation();
+    if (item.itemType === 'Playlist') {
+      await playPlaylistById(item.id);
+      return;
+    }
+    if (item.itemType === 'Release') {
+      await playAlbumById(item.id);
+      return;
+    }
+    if (item.itemType === 'FavoriteTracks') {
+      handlePlayLiked();
+      return;
+    }
+    if (item.itemType === 'Artist') {
+      navigate(`/artist/${item.id}`);
+      return;
+    }
+
     const intent = beginPlayIntent();
     try {
-      if (item.itemType === 'Playlist') {
-        const full = await getPlaylist(Number(item.id));
-        if (!isPlayIntentCurrent(intent)) return;
-        if (full?.tracks && full.tracks.length > 0) {
-          setQueue(full.tracks, 0, {
-            type: 'playlist',
-            id: String(full.id),
-            offset: full.tracks.length,
-            total: full.track_ids?.length ?? full.track_count ?? full.tracks.length,
-            hasNext: (full.track_ids?.length ?? 0) > full.tracks.length,
-            allTrackIds: full.track_ids ? full.track_ids.map(String) : undefined,
-          });
-        } else {
-          showToast('В плейлисте нет доступных треков', 'info');
-        }
-      } else if (item.itemType === 'Release') {
-        const full = await getAlbum(Number(item.id));
-        if (!isPlayIntentCurrent(intent)) return;
-        if (full?.tracks && full.tracks.length > 0) {
-          setQueue(full.tracks, 0);
-        } else {
-          showToast('В релизе нет доступных треков', 'info');
-        }
-      } else if (item.itemType === 'FavoriteTracks') {
-        handlePlayLiked();
-      } else if (item.itemType === 'PersonalWave') {
+      if (item.itemType === 'PersonalWave') {
         const tracks = await getPersonalWave(null, 15);
         if (!isPlayIntentCurrent(intent)) return;
         if (tracks && tracks.length > 0) {
@@ -346,8 +311,6 @@ export function HomePage() {
         } else {
           showToast('Не удалось загрузить треки волны', 'error');
         }
-      } else if (item.itemType === 'Artist') {
-        navigate(`/artist/${item.id}`);
       }
     } catch (err) {
       if (!isPlayIntentCurrent(intent)) return;

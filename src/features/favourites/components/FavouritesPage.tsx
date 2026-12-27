@@ -1,7 +1,13 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { getLikedTracks, getLikedAlbums, getPersonalWave, getTracksByIds, type Track, type Album } from '../../../api';
-import { beginPlayIntent, isPlayIntentCurrent, usePlayerStore } from '../../player/playerStore';
+import {
+  beginPlayIntent,
+  isPlayIntentCurrent,
+  playShuffledFavourites,
+  shuffleArrayFisherYates,
+  usePlayerStore,
+} from '../../player/playerStore';
 import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../favouritesStore';
 import { formatTime, pluralizeTracks } from '../../../lib/formatters';
@@ -333,16 +339,11 @@ export function FavouritesPage() {
     });
   };
 
-  const handleShufflePlay = () => {
-    if (likedTracks.length === 0) return;
-    const shuffled = [...likedTracks].sort(() => Math.random() - 0.5);
-    const currentOffset = tracksStateRef.current.offset;
-    const hasNext = tracksStateRef.current.hasNext || (tracksTotal ? currentOffset < tracksTotal : false);
-    setQueue(shuffled, 0, {
-      type: 'favourites',
-      offset: currentOffset,
-      hasNext,
-      total: tracksTotal ?? undefined,
+  const handleShufflePlay = async () => {
+    if (likedTracks.length === 0 && likedTrackIds.size === 0) return;
+    await playShuffledFavourites({
+      fallbackTracks: likedTracks,
+      likedIds: likedTrackIds.size > 0 ? Array.from(likedTrackIds) : undefined,
     });
   };
 
@@ -412,15 +413,13 @@ export function FavouritesPage() {
       if (tracks && tracks.length > 0) {
         startWave(tracks);
       } else if (likedTracks.length > 0) {
-        const shuffled = [...likedTracks].sort(() => Math.random() - 0.5);
-        startWave(shuffled);
+        startWave(shuffleArrayFisherYates(likedTracks));
       }
     } catch (err) {
       if (!isPlayIntentCurrent(intent)) return;
       console.error('[Favourites] Failed to start favorite wave:', err);
       if (likedTracks.length > 0) {
-        const shuffled = [...likedTracks].sort(() => Math.random() - 0.5);
-        startWave(shuffled);
+        startWave(shuffleArrayFisherYates(likedTracks));
       }
     } finally {
       setWaveLoading(false);

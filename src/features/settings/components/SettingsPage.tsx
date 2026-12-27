@@ -1713,12 +1713,12 @@ function NativeAudioSettingsSection() {
         </span>
       </div>
       <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '12px' }}>
-        Декодирование и вывод звука через Rust (symphonia + WASAPI) с нативным DSP-ядром Sony DSEE HX. Применяется со следующего трека.
+        Декодирование и вывод звука через Rust ({typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent) ? 'symphonia + CoreAudio' : 'symphonia + WASAPI'}) с нативным DSP-ядром Sony DSEE HX. Применяется со следующего трека.
       </p>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
         <ToggleRow
-          label="Использовать нативный движок (Rust + WASAPI)"
+          label={`Использовать нативный движок (Rust + ${typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent) ? 'CoreAudio' : 'WASAPI'})`}
           description="Обходит браузерный плеер для прямой DSP-обработки и вывода повышенной частоты дискретизации"
           checked={useNativeAudio}
           onChange={(v) => {

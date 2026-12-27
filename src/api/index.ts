@@ -382,8 +382,13 @@ export const getArtist = (id: number) =>
 export const getArtistReleases = (id: number, cursor?: string, limit?: number) =>
   invoke<ArtistReleasesPage>('get_artist_releases', { id, cursor, limit });
 
-export const getStreamUrl = (id: number, quality: string) =>
-  invoke<StreamInfo>('get_stream_url', { id, quality });
+export const getStreamUrl = (id: number, quality: string, forceRefresh = false) =>
+  invoke<StreamInfo>('get_stream_url', { id, quality, forceRefresh });
+
+export const prefetchStreamUrl = (id: number, quality: string) => {
+  if (!isTauri()) return Promise.resolve();
+  return invoke<void>('prefetch_stream_url', { id, quality });
+};
 
 export const probeStreamUrl = (url: string) =>
   invoke<StreamMetadata>('probe_stream_url', { url });
@@ -647,6 +652,11 @@ export const getDiscordStatus = () =>
 export const updateTaskbarPlayback = (isPlaying: boolean, canPrev: boolean, canNext: boolean) => {
   if (!isTauri()) return Promise.resolve();
   return invoke<void>('update_taskbar_playback', { isPlaying, canPrev, canNext }).catch(() => {});
+};
+
+export const setPlaybackPowerAssertion = (active: boolean): Promise<boolean> => {
+  if (!isTauri()) return Promise.resolve(false);
+  return invoke<boolean>('set_playback_power_assertion', { active }).catch(() => false);
 };
 
 export const setWindowTitle = async (title: string): Promise<void> => {

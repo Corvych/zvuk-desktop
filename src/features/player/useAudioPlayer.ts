@@ -5,7 +5,16 @@ import { listen } from '@tauri-apps/api/event';
 import { useShallow } from 'zustand/react/shallow';
 import { useNativeAudioSettingsStore } from '../settings/nativeAudioSettingsStore';
 import { usePlayerStore, type AudioQuality } from './playerStore';
-import { getStreamUrl, getTrack, logPlaybackDebug, probeStreamUrl, type StreamInfo, type Track } from '../../api';
+import {
+  getStreamUrl,
+  getTrack,
+  logPlaybackDebug,
+  prefetchStreamUrl,
+  probeStreamUrl,
+  setPlaybackPowerAssertion,
+  type StreamInfo,
+  type Track,
+} from '../../api';
 import { showToast } from '../../components/Toast';
 import { useSberCastStore, savePreCastVolume, restorePreCastVolume } from '../sbercast/sbercastStore';
 import {
@@ -119,6 +128,7 @@ export function useAudioPlayer() {
   const playbackBaselinePosRef = useRef<number>(0);
   const isLoadingStreamRef = useRef<boolean>(false);
   const nativeAwaitingInvokeRef = useRef<boolean>(false);
+  const prefetchedNextKeyRef = useRef<string | null>(null);
   const streamMetaRef = useRef<{
     fetchedAtMs: number;
     url: string | null;
@@ -378,8 +388,47 @@ export function useAudioPlayer() {
     [cancelCrossfade, destroyDeckHls, endStreamLoading]
   );
 
+  const maybePrefetchNextTrack = useCallback((state: ReturnType<typeof usePlayerStore.getState>) => {
+    if (!state.currentTrack || state.repeat === 'one' || state.shuffle || state.queue.length === 0) {
+      return;
+    }
+    let nextCandidate: Track | undefined;
+    if (state.queueIndex + 1 < state.queue.length) {
+      nextCandidate = state.queue[state.queueIndex + 1];
+    } else if (state.repeat === 'all' && state.queueIndex === state.queue.length - 1) {
+      nextCandidate = state.queue[0];
+    }
+    if (!nextCandidate || nextCandidate.id === state.currentTrack.id) return;
+
+    const key = `${state.currentTrack.id}->${nextCandidate.id}:${state.quality}`;
+    if (prefetchedNextKeyRef.current === key) return;
+    prefetchedNextKeyRef.current = key;
+
+    if (useNativeAudioSettingsStore.getState().useNativeAudio) {
+      getStreamUrl(nextCandidate.id, state.quality, false)
+        .then((info) => {
+          if (info?.url) {
+            invoke('native_audio_prefetch', {
+              url: info.url,
+              quality: info.quality.toLowerCase(),
+            }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    } else {
+      prefetchStreamUrl(nextCandidate.id, state.quality).catch(() => {});
+    }
+  }, []);
+
   const attachStream = useCallback(
-    (deckId: DeckId, streamUrl: string, startTime: number, reqSeq: number, streamInfo: StreamInfo) => {
+    (
+      deckId: DeckId,
+      streamUrl: string,
+      startTime: number,
+      reqSeq: number,
+      streamInfo: StreamInfo,
+      crossfadeMs = 0
+    ) => {
       if (reqSeq !== loadSeqRef.current || deckId !== activeDeckRef.current) return;
       const audio = deckAudioRefs.current[deckId];
       if (!audio) return;
@@ -399,6 +448,7 @@ export function useAudioPlayer() {
           volume: state.volume,
           muted: state.isMuted,
           startPaused: !state.isPlaying,
+          crossfadeMs: crossfadeMs > 0 ? Math.round(crossfadeMs) : 0,
         })
           .then(() => {
             nativeAwaitingInvokeRef.current = false;
@@ -753,6 +803,13 @@ export function useAudioPlayer() {
 
         setProgress(audio.currentTime);
 
+        if (state.isPlaying && audio.duration && !isNaN(audio.duration)) {
+          const remainingForPrefetch = audio.duration - audio.currentTime;
+          if (remainingForPrefetch <= 18 && remainingForPrefetch > 0.25) {
+            maybePrefetchNextTrack(state);
+          }
+        }
+
         const canAdvance =
           state.repeat !== 'one' &&
           (state.isWaveMode ||
@@ -886,7 +943,7 @@ export function useAudioPlayer() {
       cleanup0();
       cleanup1();
     };
-  }, [setProgress, setDuration, nextTrack, stopDeck, clearStartStallTimer, destroyDeckHls, beginStreamLoading, endStreamLoading, scheduleRecoveryOrFallback]);
+  }, [setProgress, setDuration, nextTrack, stopDeck, clearStartStallTimer, destroyDeckHls, beginStreamLoading, endStreamLoading, scheduleRecoveryOrFallback, maybePrefetchNextTrack]);
 
   // Apply user-initiated seek to active deck (preserving seek if stream is still loading)
   useEffect(() => {
@@ -986,10 +1043,13 @@ export function useAudioPlayer() {
         invoke('native_audio_stop').catch(() => {});
       }
       activeTrackIdRef.current = null;
+      prefetchedNextKeyRef.current = null;
       streamMetaRef.current = { fetchedAtMs: 0, url: null };
       recoveryRef.current = null;
       return;
     }
+
+    prefetchedNextKeyRef.current = null;
 
     if (playRevision > 0) {
       initialRestorePendingRef.current = false;
@@ -1023,7 +1083,6 @@ export function useAudioPlayer() {
 
     const armed = armedCrossfadeRef.current;
     const canCrossfade =
-      !useNative &&
       !isQualitySwitch &&
       !isRecoveryReload &&
       armed !== null &&
@@ -1031,29 +1090,37 @@ export function useAudioPlayer() {
       prevMeta.trackId === armed.fromTrackId;
 
     let targetDeck: DeckId = activeDeckRef.current;
+    let nativeCrossfadeMs = 0;
     if (canCrossfade && armed) {
       armedCrossfadeRef.current = null;
-      const incomingDeck: DeckId = armed.outgoingDeck === 0 ? 1 : 0;
-      const outgoingAudio = deckAudioRefs.current[armed.outgoingDeck];
-      const remMs =
-        outgoingAudio && outgoingAudio.duration && !isNaN(outgoingAudio.duration) && outgoingAudio.duration > outgoingAudio.currentTime
-          ? (outgoingAudio.duration - outgoingAudio.currentTime) * 1000
-          : armed.durationMs;
-      stopDeck(incomingDeck);
-      activeDeckRef.current = incomingDeck;
-      targetDeck = incomingDeck;
-      pendingCrossfadeRef.current = {
-        outgoingDeck: armed.outgoingDeck,
-        incomingDeck,
-        targetSeq: reqSeq,
-        durationMs: Math.max(500, Math.min(armed.durationMs, remMs)),
-        startTime: performance.now(),
-        incomingStartTime: null,
-      };
-      startCrossfadeLoop();
-      setProgress(0);
-      clearSeekTarget();
-      pendingSeekRef.current = null;
+      if (useNative) {
+        nativeCrossfadeMs = Math.max(200, Math.round(armed.durationMs));
+        setProgress(0);
+        clearSeekTarget();
+        pendingSeekRef.current = null;
+      } else {
+        const incomingDeck: DeckId = armed.outgoingDeck === 0 ? 1 : 0;
+        const outgoingAudio = deckAudioRefs.current[armed.outgoingDeck];
+        const remMs =
+          outgoingAudio && outgoingAudio.duration && !isNaN(outgoingAudio.duration) && outgoingAudio.duration > outgoingAudio.currentTime
+            ? (outgoingAudio.duration - outgoingAudio.currentTime) * 1000
+            : armed.durationMs;
+        stopDeck(incomingDeck);
+        activeDeckRef.current = incomingDeck;
+        targetDeck = incomingDeck;
+        pendingCrossfadeRef.current = {
+          outgoingDeck: armed.outgoingDeck,
+          incomingDeck,
+          targetSeq: reqSeq,
+          durationMs: Math.max(500, Math.min(armed.durationMs, remMs)),
+          startTime: performance.now(),
+          incomingStartTime: null,
+        };
+        startCrossfadeLoop();
+        setProgress(0);
+        clearSeekTarget();
+        pendingSeekRef.current = null;
+      }
     } else {
       cancelCrossfade();
       targetDeck = activeDeckRef.current;
@@ -1101,7 +1168,11 @@ export function useAudioPlayer() {
     async function loadStream() {
       if (!currentTrack) return;
       try {
-        const streamInfo = await getStreamUrl(currentTrack.id, effectiveQuality);
+        const forceRefresh =
+          isRecoveryReload &&
+          recoveryRef.current?.trackId === currentTrack.id &&
+          recoveryRef.current.stage !== 'initial';
+        const streamInfo = await getStreamUrl(currentTrack.id, effectiveQuality, forceRefresh);
         if (reqSeq !== loadSeqRef.current || activeDeckRef.current !== targetDeck) return;
         if (useSberCastStore.getState().isConnected) {
           endStreamLoading();
@@ -1132,7 +1203,7 @@ export function useAudioPlayer() {
         }
 
         activeTrackIdRef.current = currentTrack.id;
-        attachStream(targetDeck, streamInfo.url, startTime, reqSeq, streamInfo);
+        attachStream(targetDeck, streamInfo.url, startTime, reqSeq, streamInfo, nativeCrossfadeMs);
       } catch (err) {
         if (reqSeq !== loadSeqRef.current) return;
         console.error('[Audio Player] Failed to fetch stream URL:', err);
@@ -1360,6 +1431,15 @@ export function useAudioPlayer() {
     }
   }, [isPlaying, cancelCrossfade, clearStartStallTimer, endStreamLoading, scheduleRecoveryOrFallback]);
 
+  // Prevent macOS idle system sleep during active local playback
+  useEffect(() => {
+    const active = isPlaying && currentTrack !== null && !isSberCastConnected;
+    setPlaybackPowerAssertion(active);
+    return () => {
+      setPlaybackPowerAssertion(false);
+    };
+  }, [isPlaying, currentTrack?.id, isSberCastConnected]);
+
   // Sync volume & mute
   useEffect(() => {
     if (useSberCastStore.getState().isConnected) {
@@ -1459,6 +1539,38 @@ export function useAudioPlayer() {
       if (p.duration > 0 && Math.abs(p.duration - usePlayerStore.getState().duration) > 0.5) {
         setDuration(p.duration);
       }
+      if (p.isPlaying && p.duration > 0) {
+        const state = usePlayerStore.getState();
+        const remaining = p.duration - p.position;
+        if (remaining <= 18 && remaining > 0.25) {
+          maybePrefetchNextTrack(state);
+        }
+        const canAdvance =
+          state.repeat !== 'one' &&
+          (state.isWaveMode ||
+            (state.queueContext?.hasNext ?? false) ||
+            state.queueIndex < state.queue.length - 1 ||
+            state.repeat === 'all');
+        if (
+          state.crossfadeEnabled &&
+          state.crossfadeDuration > 0 &&
+          canAdvance &&
+          state.currentTrack &&
+          crossfadeTriggeredForRef.current !== state.currentTrack.id &&
+          p.duration > state.crossfadeDuration + 2 &&
+          remaining <= state.crossfadeDuration &&
+          remaining > 0.25
+        ) {
+          crossfadeTriggeredForRef.current = state.currentTrack.id;
+          armedCrossfadeRef.current = {
+            fromTrackId: state.currentTrack.id,
+            outgoingDeck: activeDeckRef.current,
+            durationMs: Math.min(state.crossfadeDuration, remaining) * 1000,
+            startedAt: performance.now(),
+          };
+          nextTrack(false);
+        }
+      }
       useNativeAudioSettingsStore.getState().setLiveDseeInfo({
         dspActive: p.dspActive,
         dseeProcessing: Boolean(p.dseeProcessing),
@@ -1503,7 +1615,7 @@ export function useAudioPlayer() {
       unlistenError?.();
       resetNativeAudioLevels();
     };
-  }, [useNativeAudio, setProgress, setDuration, nextTrack, stopDeck, endStreamLoading, scheduleRecoveryOrFallback]);
+  }, [useNativeAudio, setProgress, setDuration, nextTrack, stopDeck, endStreamLoading, scheduleRecoveryOrFallback, maybePrefetchNextTrack]);
 
   // Continuous progress ticker when SberCast is connected and playing
   useEffect(() => {

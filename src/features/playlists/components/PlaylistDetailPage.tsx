@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getPlaylist, getTracksByIds, type Playlist, type Track } from '../../../api';
-import { usePlayerStore } from '../../player/playerStore';
+import { playPlaylistById, shuffleArrayFisherYates, usePlayerStore } from '../../player/playerStore';
 import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { ArtistLinks } from '../../../components/ArtistLinks';
@@ -263,19 +263,16 @@ export function PlaylistDetailPage() {
     });
   };
 
-  const handleShufflePlay = () => {
-    if (tracks.length === 0) return;
-    const shuffled = [...tracks].sort(() => Math.random() - 0.5);
-    const allIds = playlist?.track_ids ? playlist.track_ids.map(String) : [];
-    const currentOffset = playlistStateRef.current.offset;
-    setQueue(shuffled, 0, {
-      type: 'playlist',
-      id: String(playlist?.id),
-      allTrackIds: allIds,
-      offset: currentOffset,
-      hasNext: allIds.length > currentOffset,
-      total: playlist?.track_count ?? allIds.length,
-    });
+  const handleShufflePlay = async () => {
+    if (tracks.length === 0 && (!playlist?.track_ids || playlist.track_ids.length === 0)) return;
+    if (playlist) {
+      await playPlaylistById(playlist.id, {
+        shuffle: true,
+        prefetchedPlaylist: { ...playlist, tracks },
+      });
+    } else {
+      setQueue(shuffleArrayFisherYates(tracks), 0);
+    }
   };
 
   if (loading) {

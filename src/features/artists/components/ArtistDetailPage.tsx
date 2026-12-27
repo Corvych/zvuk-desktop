@@ -1,8 +1,14 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getArtist, getAlbum, getArtistRadio, getArtistReleases, getCoverUrl, type ArtistDetail, type ArtistRelease } from '../../../api';
+import { getArtist, getArtistRadio, getArtistReleases, getCoverUrl, type ArtistDetail, type ArtistRelease } from '../../../api';
 
-import { beginPlayIntent, isPlayIntentCurrent, usePlayerStore } from '../../player/playerStore';
+import {
+  beginPlayIntent,
+  isPlayIntentCurrent,
+  playAlbumById,
+  shuffleArrayFisherYates,
+  usePlayerStore,
+} from '../../player/playerStore';
 import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { formatTime } from '../../../lib/formatters';
@@ -432,30 +438,14 @@ export function ArtistDetailPage() {
 
   const handleShufflePlay = () => {
     if (popularTracks.length === 0) return;
-    const shuffled = [...popularTracks];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-    setQueue(shuffled, 0);
+    setQueue(shuffleArrayFisherYates(popularTracks), 0);
   };
 
   const handlePlayRelease = async (e: React.MouseEvent, release: ArtistRelease) => {
     e.stopPropagation();
-    const intent = beginPlayIntent();
-    try {
-      const full = await getAlbum(release.id);
-      if (!isPlayIntentCurrent(intent)) return;
-      if (full?.tracks && full.tracks.length > 0) {
-        setQueue(full.tracks, 0);
-      } else {
-        showToast('В релизе нет доступных треков', 'info');
-      }
-    } catch (err) {
-      if (!isPlayIntentCurrent(intent)) return;
-      console.error('[ArtistDetailPage] Failed to play release:', err);
-      showToast('Не удалось загрузить релиз', 'error');
-    }
+    await playAlbumById(release.id, {
+      errorMessage: 'Не удалось загрузить релиз',
+    });
   };
 
   const filteredReleases = useMemo(() => {
