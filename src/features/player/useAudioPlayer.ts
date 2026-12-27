@@ -115,6 +115,8 @@ export function useAudioPlayer() {
   const fadeRafRef = useRef<number | null>(null);
   const lastCastTrackIdRef = useRef<string | null>(null);
   const loadingTimerRef = useRef<number | null>(null);
+  const startStallTimerRef = useRef<number | null>(null);
+  const playbackBaselinePosRef = useRef<number>(0);
   const isLoadingStreamRef = useRef<boolean>(false);
   const nativeAwaitingInvokeRef = useRef<boolean>(false);
   const streamMetaRef = useRef<{
@@ -223,6 +225,13 @@ export function useAudioPlayer() {
     }
   }, [setIsStreamLoading]);
 
+  const clearStartStallTimer = useCallback(() => {
+    if (startStallTimerRef.current !== null) {
+      window.clearTimeout(startStallTimerRef.current);
+      startStallTimerRef.current = null;
+    }
+  }, []);
+
   const destroyDeckHls = useCallback((deckId: DeckId) => {
     const hls = hlsRefs.current[deckId];
     if (hls) {
@@ -233,6 +242,7 @@ export function useAudioPlayer() {
 
   const stopDeck = useCallback(
     (deckId: DeckId) => {
+      clearStartStallTimer();
       destroyDeckHls(deckId);
       deckReadyRef.current[deckId] = false;
       const audio = deckAudioRefs.current[deckId];
@@ -241,7 +251,7 @@ export function useAudioPlayer() {
       }
       setDeckGain(deckId, 0);
     },
-    [destroyDeckHls]
+    [clearStartStallTimer, destroyDeckHls]
   );
 
   const cancelCrossfade = useCallback(() => {
@@ -458,10 +468,11 @@ export function useAudioPlayer() {
         }
 
         resumeAudioContext();
+        playbackBaselinePosRef.current = audio.currentTime;
         audio
           .play()
           .then(() => {
-            if (reqSeq !== loadSeqRef.current) return;
+            if (reqSeq !== loadSeqRef.current || deckId !== activeDeckRef.current) return;
             const pending = pendingCrossfadeRef.current;
             if (pending && pending.incomingDeck === deckId && pending.targetSeq === reqSeq && pending.incomingStartTime === null) {
               pending.incomingStartTime = performance.now();
@@ -469,9 +480,30 @@ export function useAudioPlayer() {
             logPlaybackDebug(
               `${label} play started: id=${usePlayerStore.getState().currentTrack?.id} vol=${audio.volume.toFixed(2)} muted=${audio.muted}`
             );
+
+            clearStartStallTimer();
+            const baselinePos = playbackBaselinePosRef.current;
+            startStallTimerRef.current = window.setTimeout(() => {
+              startStallTimerRef.current = null;
+              if (reqSeq !== loadSeqRef.current || deckId !== activeDeckRef.current) return;
+              const currState = usePlayerStore.getState();
+              if (!currState.isPlaying || useNativeAudioSettingsStore.getState().useNativeAudio) return;
+              if (audio.currentTime > baselinePos + 0.05) return;
+
+              logPlaybackDebug(
+                `Start stall watchdog fired: id=${currState.currentTrack?.id} label=${label} ct=${audio.currentTime.toFixed(2)} baseline=${baselinePos.toFixed(2)} ready=${audio.readyState} net=${audio.networkState} paused=${audio.paused} ended=${audio.ended} buf=${audio.buffered.length}`
+              );
+              scheduleRecoveryOrFallback(
+                deckId,
+                reqSeq,
+                startTime,
+                `${label} stalled at start (ready=${audio.readyState}, paused=${audio.paused})`
+              );
+            }, 6500);
           })
           .catch((err) => {
             if (reqSeq !== loadSeqRef.current) return;
+            clearStartStallTimer();
             console.warn('[Audio Player] Play error:', err);
             logPlaybackDebug(`${label} play() rejected: ${err?.name || ''} ${err?.message || err}`);
             if (err?.name === 'AbortError') return;
@@ -505,10 +537,17 @@ export function useAudioPlayer() {
             if (
               data.details === 'keyLoadError' ||
               data.details === 'fragLoadError' ||
+              data.details === 'fragDecryptError' ||
+              data.details === 'fragParsingError' ||
               data.details === 'bufferAddCodecError' ||
-              data.details === 'bufferAppendError'
+              data.details === 'bufferAppendError' ||
+              data.details === 'bufferStalledError' ||
+              data.details === 'manifestLoadError' ||
+              data.details === 'levelLoadError'
             ) {
-              logPlaybackDebug(`HLS non-fatal warning: type=${data.type} details=${data.details}`);
+              logPlaybackDebug(
+                `HLS non-fatal warning: type=${data.type} details=${data.details} err=${data.error?.message || ''}`
+              );
             }
             return;
           }
@@ -630,6 +669,14 @@ export function useAudioPlayer() {
           tryPlayIfActive('HLS');
         });
 
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          if (reqSeq !== loadSeqRef.current || deckId !== activeDeckRef.current) return;
+          if (usePlayerStore.getState().isPlaying && audio.paused && !audio.ended) {
+            resumeAudioContext();
+            audio.play().catch(() => {});
+          }
+        });
+
         attachingSeqRef.current = reqSeq;
         hlsRefs.current[deckId] = hls;
         hls.attachMedia(audio);
@@ -675,7 +722,7 @@ export function useAudioPlayer() {
           .catch(() => {});
       }
     },
-    [destroyDeckHls, stopDeck, endStreamLoading, scheduleRecoveryOrFallback]
+    [clearStartStallTimer, destroyDeckHls, stopDeck, endStreamLoading, scheduleRecoveryOrFallback]
   );
 
   // Initialize dual HTML5 Audio decks once
@@ -696,6 +743,13 @@ export function useAudioPlayer() {
           return;
         }
         if (loadingSeqRef.current === loadSeqRef.current) return;
+
+        if (audio.currentTime > playbackBaselinePosRef.current + 0.05) {
+          clearStartStallTimer();
+          if (isLoadingStreamRef.current) {
+            endStreamLoading();
+          }
+        }
 
         setProgress(audio.currentTime);
 
@@ -785,6 +839,7 @@ export function useAudioPlayer() {
       const onError = () => {
         if (deckId !== activeDeckRef.current) return;
         if (useNativeAudioSettingsStore.getState().useNativeAudio) return;
+        clearStartStallTimer();
         endStreamLoading();
         const hasSrc = Boolean(audio.getAttribute('src')) || Boolean(hlsRefs.current[deckId]);
         if (!hasSrc) return;
@@ -818,6 +873,7 @@ export function useAudioPlayer() {
     const cleanup1 = makeHandlers(1, audio1);
 
     return () => {
+      clearStartStallTimer();
       endStreamLoading();
       if (fadeRafRef.current !== null) {
         cancelAnimationFrame(fadeRafRef.current);
@@ -830,7 +886,7 @@ export function useAudioPlayer() {
       cleanup0();
       cleanup1();
     };
-  }, [setProgress, setDuration, nextTrack, stopDeck, destroyDeckHls, beginStreamLoading, endStreamLoading, scheduleRecoveryOrFallback]);
+  }, [setProgress, setDuration, nextTrack, stopDeck, clearStartStallTimer, destroyDeckHls, beginStreamLoading, endStreamLoading, scheduleRecoveryOrFallback]);
 
   // Apply user-initiated seek to active deck (preserving seek if stream is still loading)
   useEffect(() => {
@@ -1249,6 +1305,7 @@ export function useAudioPlayer() {
 
       const isLoadedForCurrentTrack =
         !isStreamStaleOrErrored &&
+        !audio.ended &&
         activeTrackIdRef.current === track.id &&
         deckReadyRef.current[deckId] &&
         Boolean(audio.getAttribute('src') || hlsRefs.current[deckId]);
@@ -1267,6 +1324,7 @@ export function useAudioPlayer() {
           }
         }
         const playSeq = loadSeqRef.current;
+        playbackBaselinePosRef.current = audio.currentTime;
         audio
           .play()
           .then(() => {
@@ -1288,18 +1346,19 @@ export function useAudioPlayer() {
         recoveryRef.current = {
           trackId: track.id,
           stage: 'initial',
-          resumeTime: usePlayerStore.getState().progress || 0,
+          resumeTime: audio.ended ? 0 : usePlayerStore.getState().progress || 0,
         };
         setReloadNonce((n) => n + 1);
       }
     } else {
+      clearStartStallTimer();
       endStreamLoading();
       cancelCrossfade();
       if (audio.getAttribute('src') || hlsRefs.current[deckId]) {
         audio.pause();
       }
     }
-  }, [isPlaying, cancelCrossfade, endStreamLoading, scheduleRecoveryOrFallback]);
+  }, [isPlaying, cancelCrossfade, clearStartStallTimer, endStreamLoading, scheduleRecoveryOrFallback]);
 
   // Sync volume & mute
   useEffect(() => {
