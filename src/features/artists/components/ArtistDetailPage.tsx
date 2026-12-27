@@ -2,7 +2,8 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getArtist, getAlbum, getArtistRadio, getArtistReleases, getCoverUrl, type ArtistDetail, type ArtistRelease } from '../../../api';
 
-import { usePlayerStore } from '../../player/playerStore';
+import { beginPlayIntent, isPlayIntentCurrent, usePlayerStore } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { formatTime } from '../../../lib/formatters';
 import { ArtistLinks } from '../../../components/ArtistLinks';
@@ -95,7 +96,18 @@ export function ArtistDetailPage() {
     startArtistWave,
     setQueue,
     togglePlay,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      isWaveMode: s.isWaveMode,
+      waveType: s.waveType,
+      waveArtist: s.waveArtist,
+      startArtistWave: s.startArtistWave,
+      setQueue: s.setQueue,
+      togglePlay: s.togglePlay,
+    }))
+  );
 
   const {
     isLiked,
@@ -374,9 +386,11 @@ export function ArtistDetailPage() {
       return;
     }
 
+    const intent = beginPlayIntent();
     try {
       setRadioLoading(true);
       const res = await getArtistRadio(artist.id, 0, 25);
+      if (!isPlayIntentCurrent(intent)) return;
       if (res?.tracks && res.tracks.length > 0) {
         startArtistWave(
           {
@@ -387,9 +401,13 @@ export function ArtistDetailPage() {
           },
           res.tracks
         );
+      } else {
+        showToast('Не удалось загрузить радио артиста', 'error');
       }
     } catch (err) {
+      if (!isPlayIntentCurrent(intent)) return;
       console.error('[ArtistDetailPage] Failed to start artist radio:', err);
+      showToast('Не удалось запустить радио артиста', 'error');
     } finally {
       setRadioLoading(false);
     }
@@ -414,19 +432,29 @@ export function ArtistDetailPage() {
 
   const handleShufflePlay = () => {
     if (popularTracks.length === 0) return;
-    const shuffled = [...popularTracks].sort(() => Math.random() - 0.5);
+    const shuffled = [...popularTracks];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
     setQueue(shuffled, 0);
   };
 
   const handlePlayRelease = async (e: React.MouseEvent, release: ArtistRelease) => {
     e.stopPropagation();
+    const intent = beginPlayIntent();
     try {
       const full = await getAlbum(release.id);
+      if (!isPlayIntentCurrent(intent)) return;
       if (full?.tracks && full.tracks.length > 0) {
         setQueue(full.tracks, 0);
+      } else {
+        showToast('В релизе нет доступных треков', 'info');
       }
     } catch (err) {
+      if (!isPlayIntentCurrent(intent)) return;
       console.error('[ArtistDetailPage] Failed to play release:', err);
+      showToast('Не удалось загрузить релиз', 'error');
     }
   };
 
@@ -529,7 +557,7 @@ export function ArtistDetailPage() {
     >
       {/* ─── Artist Backdrop Photo (Frameless Right-Flank Background Bleed with Vignette) ─── */}
       {artist.imageUrl && (
-        <div className="artist-backdrop" aria-hidden="true">
+        <div className="artist-backdrop artist-backdrop--artist" data-audio-reactive="" aria-hidden="true">
           {/* Audio-reactive glow along the edge of the vignette in the colors of the displayed rim */}
           <div
             className={`artist-backdrop__glow ${isArtistInCurrentTrack ? 'artist-backdrop__glow--reactive' : ''}`}

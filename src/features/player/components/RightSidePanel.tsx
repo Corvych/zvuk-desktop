@@ -1,13 +1,15 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { usePlayerStore } from '../playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { useDislikesStore } from '../../dislikes/dislikesStore';
 import { formatTime } from '../../../lib/formatters';
 import { CrystalIcon } from '../../../components/CrystalIcon';
 import { LikeButton } from '../../../components/LikeButton';
 import { DislikeButton } from '../../../components/DislikeButton';
-import { parseLyrics, type LyricLine } from '../lyricsParser';
-import { InstrumentalBreakIndicator } from './InstrumentalBreakIndicator';
+import { parseLyrics } from '../lyricsParser';
+import { lyricLinesToTTML } from '../ttmlConverter';
+import { AmLyricsView } from './AmLyricsView';
 import { useKaraokeSmoothTime } from '../useKaraokeSmoothTime';
 import {
   fetchUnifiedLyrics,
@@ -38,7 +40,24 @@ export function RightSidePanel() {
     playQueueTrack,
     seekTo,
     loadMoreQueueTracks,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      progress: s.sidePanelTab === 'lyrics' ? s.progress : 0,
+      queue: s.queue,
+      queueIndex: s.queueIndex,
+      queueContext: s.queueContext,
+      isFetchingMoreQueue: s.isFetchingMoreQueue,
+      sidePanelTab: s.sidePanelTab,
+      closeSidePanel: s.closeSidePanel,
+      setSidePanelTab: s.setSidePanelTab,
+      openFullscreenPlayer: s.openFullscreenPlayer,
+      playQueueTrack: s.playQueueTrack,
+      seekTo: s.seekTo,
+      loadMoreQueueTracks: s.loadMoreQueueTracks,
+    }))
+  );
 
   const isLiked = useFavouritesStore((s) => s.isLiked(currentTrack?.id));
   const toggleLikeTrack = useFavouritesStore((s) => s.toggleLikeTrack);
@@ -74,13 +93,6 @@ export function RightSidePanel() {
   });
   const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
   const sourceMenuRef = useRef<HTMLDivElement>(null);
-
-  // Lyrics scroll state
-  const lyricsContainerRef = useRef<HTMLDivElement>(null);
-  const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const isUserScrollingRef = useRef(false);
-  const userScrollTimeoutRef = useRef<number | null>(null);
-  const [showSyncButton, setShowSyncButton] = useState(false);
 
   // Fetch or update lyrics whenever track changes
   useEffect(() => {
@@ -132,123 +144,19 @@ export function RightSidePanel() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [sourceMenuOpen]);
 
-  // Parse lyrics lines
-  const parsedLyrics = useMemo<LyricLine[]>(() => {
-    if (!lyricsInfo || !lyricsInfo.lyrics) return [];
-    return parseLyrics(lyricsInfo.lyrics, lyricsInfo.is_synced);
-  }, [lyricsInfo]);
+  // Convert resolved lyrics to TTML for am-lyrics engine (BetterLyrics is already TTML)
+  const lyricsTtml = useMemo(() => {
+    if (!lyricsInfo || !lyricsInfo.lyrics) return undefined;
+    if (lyricsInfo.format === 'ttml') {
+      return lyricsInfo.lyrics;
+    }
+    const parsed = parseLyrics(lyricsInfo.lyrics, lyricsInfo.is_synced);
+    if (parsed.length === 0) return undefined;
+    return lyricLinesToTTML(parsed, lyricsInfo.is_synced, currentTrack?.duration);
+  }, [lyricsInfo, currentTrack?.duration]);
 
   // Effective audio playback time with user-configured offset
   const effectiveSmoothTime = Math.max(0, smoothTime + timingOffset);
-
-  // Calculate active lyric index with sub-second precision
-  const activeLyricIndex = useMemo(() => {
-    if (!lyricsInfo?.is_synced || parsedLyrics.length === 0) return -1;
-
-    let activeIdx = -1;
-    for (let i = 0; i < parsedLyrics.length; i++) {
-      const lineTime = parsedLyrics[i].time;
-      if (lineTime !== undefined && lineTime <= effectiveSmoothTime + 0.12) {
-        activeIdx = i;
-      } else {
-        break;
-      }
-    }
-    return activeIdx;
-  }, [parsedLyrics, effectiveSmoothTime, lyricsInfo?.is_synced]);
-
-  // Precise helper to center any lyric line by index
-  const centerLine = useCallback((index: number, smooth = true) => {
-    const container = lyricsContainerRef.current;
-    if (!container || index < 0) return;
-    const el = lineRefs.current[index];
-    if (!el) return;
-
-    const containerHeight = container.clientHeight;
-    const elTop = el.offsetTop;
-    const elHeight = el.clientHeight;
-    const targetScroll = elTop - containerHeight / 2 + elHeight / 2;
-
-    container.scrollTo({
-      top: Math.max(0, targetScroll),
-      behavior: smooth ? 'smooth' : 'auto',
-    });
-  }, []);
-
-  // Check whether active line is currently inside visible scroll area
-  const checkActiveLineVisibility = useCallback(() => {
-    const container = lyricsContainerRef.current;
-    if (!container || activeLyricIndex < 0) {
-      setShowSyncButton(false);
-      return;
-    }
-    const activeEl = lineRefs.current[activeLyricIndex];
-    if (!activeEl) {
-      setShowSyncButton(false);
-      return;
-    }
-
-    const containerHeight = container.clientHeight;
-    const scrollTop = container.scrollTop;
-    const elTop = activeEl.offsetTop - scrollTop;
-    const elBottom = elTop + activeEl.clientHeight;
-
-    const topSafe = containerHeight * 0.18;
-    const bottomSafe = containerHeight * 0.82;
-
-    if (elBottom < topSafe || elTop > bottomSafe) {
-      setShowSyncButton(true);
-    } else {
-      setShowSyncButton(false);
-    }
-  }, [activeLyricIndex]);
-
-  // Auto-scroll on active lyric line change when user is not manually scrolling
-  useEffect(() => {
-    if (sidePanelTab === 'lyrics' && activeLyricIndex >= 0) {
-      if (!isUserScrollingRef.current) {
-        centerLine(activeLyricIndex, true);
-        setShowSyncButton(false);
-      } else {
-        checkActiveLineVisibility();
-      }
-    }
-  }, [activeLyricIndex, sidePanelTab, centerLine, checkActiveLineVisibility]);
-
-  // Immediate centering when opening lyrics tab
-  useEffect(() => {
-    if (sidePanelTab === 'lyrics' && activeLyricIndex >= 0) {
-      isUserScrollingRef.current = false;
-      setShowSyncButton(false);
-      const timer = window.setTimeout(() => {
-        centerLine(activeLyricIndex, false);
-      }, 60);
-      return () => window.clearTimeout(timer);
-    }
-  }, [sidePanelTab, activeLyricIndex, centerLine]);
-
-  const handleLyricsScroll = () => {
-    isUserScrollingRef.current = true;
-    checkActiveLineVisibility();
-
-    if (userScrollTimeoutRef.current) {
-      window.clearTimeout(userScrollTimeoutRef.current);
-    }
-    userScrollTimeoutRef.current = window.setTimeout(() => {
-      const container = lyricsContainerRef.current;
-      if (container && activeLyricIndex >= 0) {
-        const activeEl = lineRefs.current[activeLyricIndex];
-        if (activeEl) {
-          const elTop = activeEl.offsetTop - container.scrollTop;
-          const elBottom = elTop + activeEl.clientHeight;
-          if (elBottom >= container.clientHeight * 0.25 && elTop <= container.clientHeight * 0.75) {
-            isUserScrollingRef.current = false;
-            setShowSyncButton(false);
-          }
-        }
-      }
-    }, 6000);
-  };
 
   const handleSourceSelect = async (sourceId: LyricsSourceId) => {
     if (!currentTrack) return;
@@ -497,120 +405,39 @@ export function RightSidePanel() {
             </div>
 
             {/* Lyrics Scrollable Container */}
-            <div
-              ref={lyricsContainerRef}
-              className="side-lyrics-container"
-              onScroll={handleLyricsScroll}
-            >
+            <div className="side-lyrics-container side-lyrics-container--am">
               {lyricsLoading ? (
                 <div className="side-lyrics-status">
                   <div className="side-lyrics-spinner" />
                   <span>Загрузка текста песни...</span>
                 </div>
-              ) : parsedLyrics.length > 0 ? (
-                <div className="side-lyrics-list">
-                  {parsedLyrics.map((line, idx) => {
-                    const isActive = idx === activeLyricIndex;
-                    const isPassed = activeLyricIndex >= 0 && idx < activeLyricIndex;
-                    const isLinePassed = line.isInstrumental
-                      ? effectiveSmoothTime >= (line.endTime ?? (line.time ?? 0) + 4)
-                      : isPassed;
-                    return (
-                      <div
-                        key={idx}
-                        ref={(el) => {
-                          lineRefs.current[idx] = el;
-                        }}
-                        className={`side-lyric-line ${
-                          isActive ? 'side-lyric-line--active' : ''
-                        } ${isPassed ? 'side-lyric-line--passed' : ''} ${
-                          line.isInstrumental ? 'side-lyric-line--instrumental' : ''
-                        } ${
-                          line.isInstrumental && isLinePassed ? 'side-lyric-line--instrumental-collapsed' : ''
-                        }`}
-                        onClick={() => {
-                          if (line.time !== undefined) {
-                            const targetAudioTime = Math.max(0, line.time - timingOffset);
-                            seekTo(targetAudioTime);
-                            setSmoothTime(targetAudioTime);
-                            isUserScrollingRef.current = false;
-                            setShowSyncButton(false);
-                            centerLine(idx, true);
-                          }
-                        }}
-                      >
-                        {line.isInstrumental ? (
-                          <InstrumentalBreakIndicator
-                            time={line.time ?? 0}
-                            endTime={line.endTime ?? (line.time ?? 0) + 4}
-                            currentTime={effectiveSmoothTime}
-                            isActive={isActive}
-                            size="medium"
-                          />
-                        ) : line.hasEnhancedTimings && line.words.length > 0 ? (
-                          <span className="side-lyric-line__words">
-                            {line.words.map((word, wIdx) => {
-                              const isWordPast = effectiveSmoothTime >= word.endTime;
-                              const isWordActive =
-                                effectiveSmoothTime >= word.time && effectiveSmoothTime < word.endTime;
-                              const wordDuration = Math.max(0.06, word.endTime - word.time);
-                              const wordFill = isWordPast
-                                ? 100
-                                : isWordActive
-                                ? Math.min(
-                                    100,
-                                    Math.max(
-                                      0,
-                                      ((effectiveSmoothTime - word.time) / wordDuration) * 100
-                                    )
-                                  )
-                                : 0;
-
-                              return (
-                                <span
-                                  key={wIdx}
-                                  className={`side-lyric-word ${
-                                    isWordActive
-                                      ? 'side-lyric-word--active'
-                                      : isWordPast
-                                      ? 'side-lyric-word--past'
-                                      : 'side-lyric-word--future'
-                                  } ${!word.hasSpaceAfter ? 'side-lyric-word--no-space' : ''}`}
-                                  style={{ '--word-fill': `${wordFill.toFixed(1)}%` } as React.CSSProperties}
-                                >
-                                  <span className="side-lyric-word__inner">{word.text}</span>
-                                </span>
-                              );
-                            })}
-                          </span>
-                        ) : (
-                          <span className="side-lyric-line__text">{line.text || '\u00A0'}</span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+              ) : currentTrack ? (
+                <AmLyricsView
+                  key={`${currentTrack.id}:${lyricsInfo?.source ?? 'am-fallback'}`}
+                  className="side-am-lyrics"
+                  ttml={lyricsTtml}
+                  songTitle={currentTrack.title}
+                  songArtist={currentTrack.artist}
+                  songAlbum={currentTrack.album ?? undefined}
+                  songDurationMs={
+                    currentTrack.duration > 0
+                      ? Math.round(currentTrack.duration * 1000)
+                      : undefined
+                  }
+                  currentTimeMs={effectiveSmoothTime * 1000}
+                  paused={!isPlaying}
+                  onLineClick={(timestampMs) => {
+                    const targetAudioTime = Math.max(0, timestampMs / 1000 - timingOffset);
+                    seekTo(targetAudioTime);
+                    setSmoothTime(targetAudioTime);
+                  }}
+                />
               ) : (
                 <div className="side-lyrics-status">
                   <span>Текст для этого трека не найден</span>
                 </div>
               )}
             </div>
-
-            {/* Floating button to return to active line if user scrolled away */}
-            {showSyncButton && activeLyricIndex >= 0 && (
-              <button
-                type="button"
-                className="side-lyrics-return-btn"
-                onClick={() => {
-                  isUserScrollingRef.current = false;
-                  setShowSyncButton(false);
-                  centerLine(activeLyricIndex, true);
-                }}
-              >
-                <span>К текущей строчке</span>
-              </button>
-            )}
           </div>
         )}
       </div>

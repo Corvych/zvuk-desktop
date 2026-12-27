@@ -73,6 +73,8 @@ interface PlayerState {
   // Current track
   currentTrack: Track | null;
   streamInfo: StreamInfo | null;
+  playRevision: number;
+  shuffleHistory: number[];
 
   // Queue
   queue: Track[];
@@ -80,6 +82,7 @@ interface PlayerState {
 
   // Playback state
   isPlaying: boolean;
+  isStreamLoading: boolean;
   progress: number; // seconds
   duration: number; // seconds
   volume: number; // 0-1
@@ -136,6 +139,7 @@ interface PlayerState {
   previousTrack: () => void;
 
   setIsPlaying: (playing: boolean) => void;
+  setIsStreamLoading: (loading: boolean) => void;
   togglePlay: () => void;
   setProgress: (seconds: number) => void;
   setDuration: (seconds: number) => void;
@@ -167,15 +171,70 @@ interface PlayerState {
 
 let activeQueueFetchPromise: Promise<boolean> | null = null;
 let activeFetchContextId = 0;
+let playIntentGeneration = 0;
+let activeNextTrackSeq = 0;
+
+export function beginPlayIntent(): number {
+  return ++playIntentGeneration;
+}
+
+export function isPlayIntentCurrent(intentId: number): boolean {
+  return intentId === playIntentGeneration;
+}
+
+function findNextSequentialIndex(
+  queue: Track[],
+  fromIndex: number
+): number | null {
+  for (let i = fromIndex + 1; i < queue.length; i++) {
+    if (!isTrackHidden(queue[i])) return i;
+  }
+  return null;
+}
+
+function findFirstPlayableIndex(queue: Track[]): number {
+  const idx = queue.findIndex((t) => !isTrackHidden(t));
+  return idx >= 0 ? idx : 0;
+}
+
+function pickNextShuffleIndex(
+  queue: Track[],
+  currentIndex: number,
+  isWaveMode: boolean
+): number | null {
+  if (queue.length <= 1) return null;
+  if (isWaveMode) {
+    const aheadUnplayed: number[] = [];
+    for (let i = currentIndex + 1; i < queue.length; i++) {
+      if (!isTrackHidden(queue[i])) aheadUnplayed.push(i);
+    }
+    if (aheadUnplayed.length > 0) {
+      return aheadUnplayed[Math.floor(Math.random() * aheadUnplayed.length)];
+    }
+  }
+  const nonHidden: number[] = [];
+  const fallback: number[] = [];
+  for (let i = 0; i < queue.length; i++) {
+    if (i === currentIndex) continue;
+    fallback.push(i);
+    if (!isTrackHidden(queue[i])) nonHidden.push(i);
+  }
+  const pool = nonHidden.length > 0 ? nonHidden : fallback;
+  if (pool.length === 0) return null;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
 
 export const usePlayerStore = create<PlayerState>()(
   persist(
     (set, get) => ({
       currentTrack: null,
       streamInfo: null,
+      playRevision: 0,
+      shuffleHistory: [],
       queue: [],
       queueIndex: -1,
       isPlaying: false,
+      isStreamLoading: false,
       progress: 0,
       duration: 0,
       volume: 0.7,
@@ -204,10 +263,18 @@ export const usePlayerStore = create<PlayerState>()(
       setCrossfadeDuration: (seconds) =>
         set({ crossfadeDuration: Math.max(1, Math.min(12, Math.round(seconds))) }),
 
-      setTrack: (track, streamInfo) =>
-        set({
+      setTrack: (track, streamInfo) => {
+        playIntentGeneration++;
+        activeNextTrackSeq++;
+        activeFetchContextId++;
+        activeQueueFetchPromise = null;
+        set((state) => ({
           currentTrack: track,
           streamInfo: streamInfo ?? null,
+          queue: [track],
+          queueIndex: 0,
+          shuffleHistory: [],
+          playRevision: state.playRevision + 1,
           progress: 0,
           seekTarget: null,
           duration: track.duration,
@@ -220,15 +287,23 @@ export const usePlayerStore = create<PlayerState>()(
           artistRadioPlayedCount: 0,
           trackRadioPlayedCount: 0,
           queueContext: null,
-        }),
+          isFetchingMoreQueue: false,
+        }));
+      },
 
       setQueue: (tracks, startIndex = 0, context = null) => {
+        if (!tracks || tracks.length === 0) return;
+        const safeIndex = Math.max(0, Math.min(startIndex, tracks.length - 1));
+        playIntentGeneration++;
+        activeNextTrackSeq++;
         activeFetchContextId++;
         activeQueueFetchPromise = null;
-        set({
+        set((state) => ({
           queue: tracks,
-          queueIndex: startIndex,
-          currentTrack: tracks[startIndex] ?? null,
+          queueIndex: safeIndex,
+          currentTrack: tracks[safeIndex],
+          shuffleHistory: [],
+          playRevision: state.playRevision + 1,
           progress: 0,
           seekTarget: null,
           isPlaying: true,
@@ -240,10 +315,10 @@ export const usePlayerStore = create<PlayerState>()(
           trackRadioPlayedCount: 0,
           queueContext: context ?? null,
           isFetchingMoreQueue: false,
-        });
+        }));
 
         // If starting near the end of loaded tracks, proactively prefetch next page
-        const remaining = tracks.length - (startIndex + 1);
+        const remaining = tracks.length - (safeIndex + 1);
         if (context?.hasNext && remaining <= 5) {
           get().loadMoreQueueTracks().catch((err) =>
             console.warn('[playerStore] Initial prefetch error:', err)
@@ -275,15 +350,23 @@ export const usePlayerStore = create<PlayerState>()(
         }),
 
       playQueueTrack: (index: number) => {
-        const { queue } = get();
+        const { queue, queueIndex, shuffle, shuffleHistory } = get();
         if (index >= 0 && index < queue.length) {
-          set({
+          playIntentGeneration++;
+          activeNextTrackSeq++;
+          const nextHistory =
+            shuffle && queueIndex >= 0 && index !== queueIndex
+              ? [...shuffleHistory, queueIndex].slice(-100)
+              : shuffleHistory;
+          set((state) => ({
             queueIndex: index,
             currentTrack: queue[index],
+            shuffleHistory: nextHistory,
+            playRevision: state.playRevision + 1,
             progress: 0,
-            seekTarget: null,
+            seekTarget: index === queueIndex ? 0 : null,
             isPlaying: true,
-          });
+          }));
           const remaining = queue.length - (index + 1);
           if (remaining <= 5 && get().queueContext?.hasNext) {
             get().loadMoreQueueTracks().catch(() => {});
@@ -406,8 +489,14 @@ export const usePlayerStore = create<PlayerState>()(
         return activeQueueFetchPromise;
       },
 
-      startWave: (initialTracks, options) =>
-        set({
+      startWave: (initialTracks, options) => {
+        if (!initialTracks || initialTracks.length === 0) return;
+        playIntentGeneration++;
+        activeNextTrackSeq++;
+        activeFetchContextId++;
+        activeQueueFetchPromise = null;
+        const firstTrack = initialTracks[0];
+        set((state) => ({
           isWaveMode: true,
           waveType: 'personal',
           waveArtist: null,
@@ -417,13 +506,23 @@ export const usePlayerStore = create<PlayerState>()(
           waveOptions: options ?? { popular: null, mood: 'energy:0.5,fun:0.5' },
           queue: initialTracks,
           queueIndex: 0,
-          currentTrack: initialTracks[0] ?? null,
+          currentTrack: firstTrack,
+          shuffleHistory: [],
+          playRevision: state.playRevision + 1,
+          queueContext: null,
+          isFetchingMoreQueue: false,
           progress: 0,
           seekTarget: null,
           isPlaying: true,
-        }),
+        }));
+      },
 
       startArtistWave: (artist, initialTracks) => {
+        if (!initialTracks || initialTracks.length === 0) return;
+        playIntentGeneration++;
+        activeNextTrackSeq++;
+        activeFetchContextId++;
+        activeQueueFetchPromise = null;
         let resolvedArtist = { ...artist };
         if (!resolvedArtist.palette || !resolvedArtist.imageUrl) {
           const match = initialTracks
@@ -439,7 +538,8 @@ export const usePlayerStore = create<PlayerState>()(
           }
         }
 
-        set({
+        const firstTrack = initialTracks[0];
+        set((state) => ({
           isWaveMode: true,
           waveType: 'artist',
           waveArtist: resolvedArtist,
@@ -449,14 +549,23 @@ export const usePlayerStore = create<PlayerState>()(
           waveOptions: null,
           queue: initialTracks,
           queueIndex: 0,
-          currentTrack: initialTracks[0] ?? null,
+          currentTrack: firstTrack,
+          shuffleHistory: [],
+          playRevision: state.playRevision + 1,
+          queueContext: null,
+          isFetchingMoreQueue: false,
           progress: 0,
           seekTarget: null,
           isPlaying: true,
-        });
+        }));
       },
 
       startTrackWave: (track, initialTracks) => {
+        if (!initialTracks || initialTracks.length === 0) return;
+        playIntentGeneration++;
+        activeNextTrackSeq++;
+        activeFetchContextId++;
+        activeQueueFetchPromise = null;
         let resolvedTrack = { ...track };
         if (!resolvedTrack.palette || !resolvedTrack.imageUrl) {
           const match = initialTracks.find((t) => String(t.id) === String(track.id));
@@ -470,7 +579,8 @@ export const usePlayerStore = create<PlayerState>()(
           }
         }
 
-        set({
+        const firstTrack = initialTracks[0];
+        set((state) => ({
           isWaveMode: true,
           waveType: 'track',
           waveArtist: null,
@@ -480,11 +590,15 @@ export const usePlayerStore = create<PlayerState>()(
           waveOptions: null,
           queue: initialTracks,
           queueIndex: 0,
-          currentTrack: initialTracks[0] ?? null,
+          currentTrack: firstTrack,
+          shuffleHistory: [],
+          playRevision: state.playRevision + 1,
+          queueContext: null,
+          isFetchingMoreQueue: false,
           progress: 0,
           seekTarget: null,
           isPlaying: true,
-        });
+        }));
       },
 
       startTrackRadio: async (track: Track) => {
@@ -532,12 +646,55 @@ export const usePlayerStore = create<PlayerState>()(
 
       removeFromQueue: (index) =>
         set((state) => {
+          if (index < 0 || index >= state.queue.length) return state;
           const newQueue = [...state.queue];
           newQueue.splice(index, 1);
-          return { queue: newQueue };
+
+          const nextHistory = state.shuffleHistory
+            .filter((idx) => idx !== index)
+            .map((idx) => (idx > index ? idx - 1 : idx));
+
+          if (newQueue.length === 0) {
+            return {
+              queue: [],
+              queueIndex: -1,
+              currentTrack: null,
+              shuffleHistory: [],
+              isPlaying: false,
+              progress: 0,
+              seekTarget: null,
+              duration: 0,
+              playRevision: state.playRevision + 1,
+            };
+          }
+
+          if (index < state.queueIndex) {
+            return {
+              queue: newQueue,
+              queueIndex: state.queueIndex - 1,
+              shuffleHistory: nextHistory,
+            };
+          }
+
+          if (index === state.queueIndex) {
+            const nextIdx = Math.min(index, newQueue.length - 1);
+            return {
+              queue: newQueue,
+              queueIndex: nextIdx,
+              currentTrack: newQueue[nextIdx],
+              shuffleHistory: nextHistory,
+              progress: 0,
+              seekTarget: null,
+              playRevision: state.playRevision + 1,
+            };
+          }
+
+          return { queue: newQueue, shuffleHistory: nextHistory };
         }),
 
       nextTrack: async (isSkipped?: boolean | unknown) => {
+        const mySeq = ++activeNextTrackSeq;
+        const myIntent = playIntentGeneration;
         const {
           queue,
           queueIndex,
@@ -552,21 +709,34 @@ export const usePlayerStore = create<PlayerState>()(
           currentTrack,
           progress,
           waveOptions,
+          waveMood,
         } = get();
         if (queue.length === 0 && !isWaveMode) return;
 
         const skipped = typeof isSkipped === 'boolean' ? isSkipped : true;
+        const waveTypeParam = waveMood?.discovery === 'favorite' ? 'FAVTRACKS' : null;
 
-        // If in artist wave mode:
+        // Repeat current track seamlessly via playRevision bump without replenishing wave
+        if (repeat === 'one' && currentTrack) {
+          set((state) => ({
+            progress: 0,
+            seekTarget: null,
+            isPlaying: true,
+            playRevision: state.playRevision + 1,
+          }));
+          return;
+        }
+
+        // Background wave/radio queue replenishment (guarded by playIntentGeneration)
         if (isWaveMode && waveType === 'artist' && waveArtist) {
           const nextPlayedCount = artistRadioPlayedCount + 1;
           set({ artistRadioPlayedCount: nextPlayedCount });
 
-          // If remaining tracks in queue <= 5, fetch more tracks with cursor = nextPlayedCount
           const remainingInQueue = queue.length - (queueIndex + 1);
           if (remainingInQueue <= 5) {
             getArtistRadio(waveArtist.id, nextPlayedCount, 25)
               .then((res) => {
+                if (!isPlayIntentCurrent(myIntent) || !get().isWaveMode) return;
                 if (res?.tracks && res.tracks.length > 0) {
                   const currentQueue = get().queue;
                   const tailIds = new Set(currentQueue.slice(-15).map((t) => t.id));
@@ -582,11 +752,11 @@ export const usePlayerStore = create<PlayerState>()(
           const nextPlayedCount = (trackRadioPlayedCount || 0) + 1;
           set({ trackRadioPlayedCount: nextPlayedCount });
 
-          // If remaining tracks in queue <= 5, fetch more tracks with cursor = nextPlayedCount
           const remainingInQueue = queue.length - (queueIndex + 1);
           if (remainingInQueue <= 5) {
             getTrackRadio(waveTrack.id, nextPlayedCount, 25)
               .then((res) => {
+                if (!isPlayIntentCurrent(myIntent) || !get().isWaveMode) return;
                 if (res?.tracks && res.tracks.length > 0) {
                   const currentQueue = get().queue;
                   const tailIds = new Set(currentQueue.slice(-15).map((t) => t.id));
@@ -599,7 +769,6 @@ export const usePlayerStore = create<PlayerState>()(
               .catch((err) => console.warn('[TrackRadio] Failed to fetch next wave tracks:', err));
           }
         } else if (isWaveMode && currentTrack) {
-          // Standard personal wave replenishment
           const contentInput: PersonalWaveContentInput = {
             trackId: String(currentTrack.id),
             trackDuration: Math.max(0, Math.round(currentTrack.duration)),
@@ -607,9 +776,9 @@ export const usePlayerStore = create<PlayerState>()(
             isSkipped: skipped,
           };
 
-          const waveTypeParam = get().waveMood?.discovery === 'favorite' ? 'FAVTRACKS' : null;
           getPersonalWave(contentInput, 2, waveOptions, 'AMAZME', waveTypeParam)
             .then((newTracks) => {
+              if (!isPlayIntentCurrent(myIntent) || !get().isWaveMode) return;
               if (newTracks && newTracks.length > 0) {
                 const currentQueue = get().queue;
                 const tailIds = new Set(currentQueue.slice(-10).map((t) => t.id));
@@ -619,125 +788,159 @@ export const usePlayerStore = create<PlayerState>()(
                 }
               }
             })
+            .catch((err) => console.warn('[PersonalWave] Background replenish failed:', err));
         }
 
-        let nextIndex: number;
-        if (repeat === 'one') {
-          nextIndex = queueIndex;
-        } else if (shuffle) {
-          nextIndex = Math.floor(Math.random() * queue.length);
-        } else {
-          nextIndex = queueIndex + 1;
-          if (nextIndex >= queue.length) {
-            if (isWaveMode) {
-              if (waveType === 'artist' && waveArtist) {
-                // End of artist radio queue reached, fetch synchronously
-                try {
-                  const res = await getArtistRadio(waveArtist.id, get().artistRadioPlayedCount, 25);
-                  if (res?.tracks && res.tracks.length > 0) {
-                    const currentQueue = get().queue;
-                    const tailIds = new Set(currentQueue.slice(-15).map((t) => t.id));
-                    const newTracks = res.tracks.filter((t) => !tailIds.has(t.id));
-                    const toUse = newTracks.length > 0 ? newTracks : res.tracks;
-                    set({
-                      queue: [...currentQueue, ...toUse],
-                      queueIndex: currentQueue.length,
-                      currentTrack: toUse[0],
-                      progress: 0,
-                      isPlaying: true,
-                    });
-                    return;
-                  }
-                } catch (e) {
-                  console.error('[ArtistRadio] End of queue fetch failed:', e);
-                }
-              } else if (waveType === 'track' && waveTrack) {
-                // End of track radio queue reached, fetch synchronously
-                try {
-                  const res = await getTrackRadio(waveTrack.id, get().trackRadioPlayedCount || 0, 25);
-                  if (res?.tracks && res.tracks.length > 0) {
-                    const currentQueue = get().queue;
-                    const tailIds = new Set(currentQueue.slice(-15).map((t) => t.id));
-                    const newTracks = res.tracks.filter((t) => !tailIds.has(t.id));
-                    const toUse = newTracks.length > 0 ? newTracks : res.tracks;
-                    set({
-                      queue: [...currentQueue, ...toUse],
-                      queueIndex: currentQueue.length,
-                      currentTrack: toUse[0],
-                      progress: 0,
-                      isPlaying: true,
-                    });
-                    return;
-                  }
-                } catch (e) {
-                  console.error('[TrackRadio] End of queue fetch failed:', e);
-                }
-              } else {
-                // If we reached the end of the queue in wave mode, fetch synchronously
-                try {
-                  const contentInput: PersonalWaveContentInput | null = currentTrack
-                    ? {
-                        trackId: String(currentTrack.id),
-                        trackDuration: Math.max(0, Math.round(currentTrack.duration)),
-                        playDuration: Math.max(0, Math.round(progress)),
-                        isSkipped: skipped,
-                      }
-                    : null;
-                  const newTracks = await getPersonalWave(contentInput, 1, waveOptions);
-                  const validTracks = newTracks?.filter((t) => !isTrackHidden(t)) ?? [];
-                  if (validTracks.length > 0) {
-                    const currentQueue = get().queue;
-                    set({
-                      queue: [...currentQueue, ...validTracks],
-                      queueIndex: currentQueue.length,
-                      currentTrack: validTracks[0],
-                      progress: 0,
-                      seekTarget: null,
-                      isPlaying: true,
-                    });
-                    return;
-                  }
-                } catch (e) {
-                  console.error('[PersonalWave] End of queue fetch failed:', e);
-                }
-              }
-            } else if (get().queueContext?.hasNext) {
-              // End of queue reached in paginated source: await next page!
-              await get().loadMoreQueueTracks();
-              const updatedQueue = get().queue;
-              if (nextIndex < updatedQueue.length) {
-                set({
-                  queueIndex: nextIndex,
-                  currentTrack: updatedQueue[nextIndex],
-                  progress: 0,
-                  seekTarget: null,
-                  isPlaying: true,
-                });
-                const remainingAfter = updatedQueue.length - (nextIndex + 1);
-                if (remainingAfter <= 5 && get().queueContext?.hasNext) {
-                  get().loadMoreQueueTracks().catch(() => {});
-                }
-                return;
-              }
-            }
-
-            if (repeat === 'all') {
-              nextIndex = 0;
-            } else {
-              set({ isPlaying: false, seekTarget: null });
+        let nextIndex: number | null = null;
+        if (shuffle) {
+          nextIndex = pickNextShuffleIndex(queue, queueIndex, isWaveMode);
+          if (nextIndex === null && queue.length === 1 && !isWaveMode) {
+            if (repeat === 'all' || skipped) {
+              set((state) => ({
+                queueIndex: 0,
+                currentTrack: queue[0],
+                progress: 0,
+                seekTarget: null,
+                isPlaying: true,
+                playRevision: state.playRevision + 1,
+              }));
               return;
             }
           }
+        } else {
+          nextIndex = findNextSequentialIndex(queue, queueIndex);
         }
 
+        if (nextIndex === null) {
+          if (isWaveMode) {
+            if (waveType === 'artist' && waveArtist) {
+              try {
+                const res = await getArtistRadio(waveArtist.id, get().artistRadioPlayedCount, 25);
+                if (activeNextTrackSeq !== mySeq || !isPlayIntentCurrent(myIntent)) return;
+                if (res?.tracks && res.tracks.length > 0) {
+                  const currentQueue = get().queue;
+                  const tailIds = new Set(currentQueue.slice(-15).map((t) => t.id));
+                  const nonHidden = res.tracks.filter((t) => !tailIds.has(t.id) && !isTrackHidden(t));
+                  const toUse = nonHidden.length > 0 ? nonHidden : res.tracks.filter((t) => !isTrackHidden(t));
+                  const finalBatch = toUse.length > 0 ? toUse : res.tracks;
+                  set((state) => ({
+                    queue: [...currentQueue, ...finalBatch],
+                    queueIndex: currentQueue.length,
+                    currentTrack: finalBatch[0],
+                    progress: 0,
+                    seekTarget: null,
+                    isPlaying: true,
+                    playRevision: state.playRevision + 1,
+                  }));
+                  return;
+                }
+              } catch (e) {
+                console.error('[ArtistRadio] End of queue fetch failed:', e);
+              }
+            } else if (waveType === 'track' && waveTrack) {
+              try {
+                const res = await getTrackRadio(waveTrack.id, get().trackRadioPlayedCount || 0, 25);
+                if (activeNextTrackSeq !== mySeq || !isPlayIntentCurrent(myIntent)) return;
+                if (res?.tracks && res.tracks.length > 0) {
+                  const currentQueue = get().queue;
+                  const tailIds = new Set(currentQueue.slice(-15).map((t) => t.id));
+                  const nonHidden = res.tracks.filter((t) => !tailIds.has(t.id) && !isTrackHidden(t));
+                  const toUse = nonHidden.length > 0 ? nonHidden : res.tracks.filter((t) => !isTrackHidden(t));
+                  const finalBatch = toUse.length > 0 ? toUse : res.tracks;
+                  set((state) => ({
+                    queue: [...currentQueue, ...finalBatch],
+                    queueIndex: currentQueue.length,
+                    currentTrack: finalBatch[0],
+                    progress: 0,
+                    seekTarget: null,
+                    isPlaying: true,
+                    playRevision: state.playRevision + 1,
+                  }));
+                  return;
+                }
+              } catch (e) {
+                console.error('[TrackRadio] End of queue fetch failed:', e);
+              }
+            } else {
+              try {
+                const contentInput: PersonalWaveContentInput | null = currentTrack
+                  ? {
+                      trackId: String(currentTrack.id),
+                      trackDuration: Math.max(0, Math.round(currentTrack.duration)),
+                      playDuration: Math.max(0, Math.round(progress)),
+                      isSkipped: skipped,
+                    }
+                  : null;
+                const newTracks = await getPersonalWave(contentInput, 3, waveOptions, 'AMAZME', waveTypeParam);
+                if (activeNextTrackSeq !== mySeq || !isPlayIntentCurrent(myIntent)) return;
+                const validTracks = newTracks?.filter((t) => !isTrackHidden(t)) ?? [];
+                const finalBatch = validTracks.length > 0 ? validTracks : (newTracks ?? []);
+                if (finalBatch.length > 0) {
+                  const currentQueue = get().queue;
+                  set((state) => ({
+                    queue: [...currentQueue, ...finalBatch],
+                    queueIndex: currentQueue.length,
+                    currentTrack: finalBatch[0],
+                    progress: 0,
+                    seekTarget: null,
+                    isPlaying: true,
+                    playRevision: state.playRevision + 1,
+                  }));
+                  return;
+                }
+              } catch (e) {
+                console.error('[PersonalWave] End of queue fetch failed:', e);
+              }
+            }
+          } else if (get().queueContext?.hasNext) {
+            await get().loadMoreQueueTracks();
+            if (activeNextTrackSeq !== mySeq || !isPlayIntentCurrent(myIntent)) return;
+            const updatedQueue = get().queue;
+            const nextAfterLoad = findNextSequentialIndex(updatedQueue, queueIndex);
+            if (nextAfterLoad !== null && nextAfterLoad < updatedQueue.length) {
+              set((state) => ({
+                queueIndex: nextAfterLoad,
+                currentTrack: updatedQueue[nextAfterLoad],
+                progress: 0,
+                seekTarget: null,
+                isPlaying: true,
+                playRevision: state.playRevision + 1,
+              }));
+              const remainingAfter = updatedQueue.length - (nextAfterLoad + 1);
+              if (remainingAfter <= 5 && get().queueContext?.hasNext) {
+                get().loadMoreQueueTracks().catch(() => {});
+              }
+              return;
+            }
+          }
+
+          if (repeat === 'all' && queue.length > 0) {
+            nextIndex = findFirstPlayableIndex(queue);
+          } else {
+            set({ isPlaying: false, seekTarget: null });
+            return;
+          }
+        }
+
+        if (activeNextTrackSeq !== mySeq || !isPlayIntentCurrent(myIntent)) return;
         const currentQueue = get().queue;
-        set({
-          queueIndex: nextIndex,
-          currentTrack: currentQueue[nextIndex],
+        if (nextIndex === null || nextIndex < 0 || nextIndex >= currentQueue.length) {
+          set({ isPlaying: false, seekTarget: null });
+          return;
+        }
+
+        set((state) => ({
+          queueIndex: nextIndex!,
+          currentTrack: currentQueue[nextIndex!],
+          shuffleHistory:
+            shuffle && queueIndex >= 0 && nextIndex !== queueIndex
+              ? [...state.shuffleHistory, queueIndex].slice(-100)
+              : state.shuffleHistory,
           progress: 0,
           seekTarget: null,
           isPlaying: true,
-        });
+          playRevision: state.playRevision + 1,
+        }));
 
         // Proactively prefetch more tracks when remaining tracks <= 5
         const remainingInQueue = currentQueue.length - (nextIndex + 1);
@@ -749,27 +952,73 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       previousTrack: () => {
-        const { queue, queueIndex, progress } = get();
-        if (queue.length === 0) return;
-
-        // If more than 3s into the track, restart it
-        if (progress > 3) {
-          set({ progress: 0, seekTarget: 0 });
+        const { queue, queueIndex, progress, shuffle, shuffleHistory, repeat, currentTrack } = get();
+        if (queue.length === 0) {
+          if (currentTrack) {
+            set((state) => ({
+              progress: 0,
+              seekTarget: 0,
+              isPlaying: true,
+              playRevision: state.playRevision + 1,
+            }));
+          }
           return;
         }
 
-        const prevIndex = queueIndex > 0 ? queueIndex - 1 : queue.length - 1;
-        set({
+        activeNextTrackSeq++;
+
+        // If more than 3s into the track, restart it from 0 and ensure playback
+        if (progress > 3) {
+          set({ progress: 0, seekTarget: 0, isPlaying: true });
+          return;
+        }
+
+        if (shuffle && shuffleHistory.length > 0) {
+          const nextHistory = [...shuffleHistory];
+          while (nextHistory.length > 0) {
+            const candidate = nextHistory.pop()!;
+            if (candidate >= 0 && candidate < queue.length && candidate !== queueIndex) {
+              set((state) => ({
+                queueIndex: candidate,
+                currentTrack: queue[candidate],
+                shuffleHistory: nextHistory,
+                progress: 0,
+                seekTarget: null,
+                isPlaying: true,
+                playRevision: state.playRevision + 1,
+              }));
+              return;
+            }
+          }
+        }
+
+        const prevIndex =
+          queueIndex > 0
+            ? queueIndex - 1
+            : repeat === 'all' || queue.length > 1
+            ? queue.length - 1
+            : 0;
+
+        set((state) => ({
           queueIndex: prevIndex,
           currentTrack: queue[prevIndex],
           progress: 0,
-          seekTarget: null,
+          seekTarget: prevIndex === queueIndex ? 0 : null,
           isPlaying: true,
-        });
+          playRevision: state.playRevision + 1,
+        }));
       },
 
-      setIsPlaying: (playing) => set({ isPlaying: playing }),
-      togglePlay: () => set((state) => ({ isPlaying: !state.isPlaying })),
+      setIsPlaying: (playing) =>
+        set((state) => {
+          if (playing && !state.currentTrack) return state;
+          return { isPlaying: playing };
+        }),
+      togglePlay: () =>
+        set((state) => {
+          if (!state.currentTrack) return state;
+          return { isPlaying: !state.isPlaying };
+        }),
       setProgress: (seconds) => set({ progress: seconds }),
       setDuration: (seconds) => set({ duration: seconds }),
       // User-initiated seek: update both display and signal the audio element
@@ -780,7 +1029,7 @@ export const usePlayerStore = create<PlayerState>()(
       toggleMute: () => set((state) => ({ isMuted: !state.isMuted })),
       setQuality: (q) => set({ quality: q }),
 
-      toggleShuffle: () => set((state) => ({ shuffle: !state.shuffle })),
+      toggleShuffle: () => set((state) => ({ shuffle: !state.shuffle, shuffleHistory: [] })),
       cycleRepeat: () =>
         set((state) => {
           const modes: RepeatMode[] = ['off', 'all', 'one'];
@@ -794,20 +1043,35 @@ export const usePlayerStore = create<PlayerState>()(
           isHiFi: info.quality === 'Flac',
         }),
 
-      clearPlayer: () =>
-        set({
+      setIsStreamLoading: (loading) => set({ isStreamLoading: loading }),
+
+      clearPlayer: () => {
+        playIntentGeneration++;
+        activeNextTrackSeq++;
+        activeFetchContextId++;
+        activeQueueFetchPromise = null;
+        set((state) => ({
           currentTrack: null,
           streamInfo: null,
           queue: [],
           queueIndex: -1,
+          shuffleHistory: [],
+          playRevision: state.playRevision + 1,
           isPlaying: false,
+          isStreamLoading: false,
           progress: 0,
+          seekTarget: null,
           duration: 0,
           isWaveMode: false,
           waveType: 'personal',
           waveArtist: null,
+          waveTrack: null,
           artistRadioPlayedCount: 0,
-        }),
+          trackRadioPlayedCount: 0,
+          queueContext: null,
+          isFetchingMoreQueue: false,
+        }));
+      },
 
       openFullscreenPlayer: (tab = 'track') =>
         set({ isFullscreenPlayerOpen: true, fullscreenTab: tab }),
@@ -863,7 +1127,18 @@ export const usePlayerStore = create<PlayerState>()(
       onRehydrateStorage: () => (state) => {
         if (state) {
           state.isPlaying = false;
+          state.isStreamLoading = false;
           state.seekTarget = null;
+          state.playRevision = 0;
+          state.shuffleHistory = [];
+          if (state.queue.length === 0) {
+            state.queueIndex = -1;
+          } else if (state.queueIndex < 0 || state.queueIndex >= state.queue.length) {
+            state.queueIndex = state.currentTrack
+              ? state.queue.findIndex((t) => String(t.id) === String(state.currentTrack?.id))
+              : 0;
+            if (state.queueIndex < 0) state.queueIndex = 0;
+          }
         }
       },
     }

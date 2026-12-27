@@ -1,8 +1,10 @@
-import { NavLink } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { NavLink, useLocation } from 'react-router-dom';
 import { useAuthStore } from '../features/auth/authStore';
 import { HeartIcon } from './HeartIcon';
 import { useUpdateStore } from '../features/updater/updateStore';
 import { UpdateSidebarButton } from '../features/updater/components/UpdateSidebarButton';
+import { createGlass, createSpring } from '../lib/liquidglass/liquid-glass.js';
 
 interface NavItem {
   to: string;
@@ -56,17 +58,100 @@ const navItems: NavItem[] = [
 
 export function Sidebar() {
   const hasUpdate = useUpdateStore((s) => s.hasUpdate);
+  const location = useLocation();
+  const navRef = useRef<HTMLDivElement>(null);
+  const lensRef = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const springRef = useRef<ReturnType<typeof createSpring> | null>(null);
+  const [hasActiveNav, setHasActiveNav] = useState(false);
+
+  const activeIndex = navItems.findIndex((item) =>
+    item.end ? location.pathname === item.to : location.pathname.startsWith(item.to)
+  );
+  const isFavouritesActive = activeIndex === 3;
+
+  useEffect(() => {
+    const lensEl = lensRef.current;
+    if (!lensEl) return;
+
+    const glass = createGlass(lensEl, {
+      mode: 'backdrop',
+      radius: 22,
+      refraction: 10,
+      bezel: 0.75,
+      curvature: 3.5,
+      chroma: 0,
+      specular: 0,
+      blur: 6,
+    });
+
+    const spring = createSpring(
+      0,
+      (y: number, vel: number) => {
+        if (!lensRef.current) return;
+        const stretch = Math.min(0.26, Math.abs(vel) * 0.00038);
+        const scaleY = 1 + stretch;
+        const scaleX = 1 - stretch * 0.42;
+        lensRef.current.style.transform = `translate3d(0, ${y.toFixed(2)}px, 0) scaleX(${scaleX.toFixed(3)}) scaleY(${scaleY.toFixed(3)})`;
+      },
+      { stiffness: 360, damping: 26, mass: 1 }
+    );
+    springRef.current = spring;
+
+    return () => {
+      spring.stop();
+      springRef.current = null;
+      glass?.destroy?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const lensEl = lensRef.current;
+    const spring = springRef.current;
+    if (!lensEl || !spring) return;
+
+    if (activeIndex < 0) {
+      setHasActiveNav(false);
+      lensEl.style.opacity = '0';
+      return;
+    }
+
+    const targetItem = itemRefs.current[activeIndex];
+    if (!targetItem) return;
+
+    const targetY = targetItem.offsetTop;
+    const isFirstReveal = !hasActiveNav;
+    setHasActiveNav(true);
+    lensEl.style.opacity = '1';
+    spring.set(targetY, { immediate: isFirstReveal });
+  }, [activeIndex, hasActiveNav]);
 
   return (
     <nav className="sidebar sidebar-area" aria-label="Боковое меню">
-      <div className="sidebar__nav">
-        {navItems.map((item) => (
-          <div key={item.to} className="sidebar__item-wrapper">
+      <div
+        ref={navRef}
+        className={`sidebar__nav ${hasActiveNav ? 'sidebar__nav--has-lens' : ''}`}
+      >
+        <div
+          ref={lensRef}
+          className={`sidebar__lens ${isFavouritesActive ? 'sidebar__lens--favourites' : ''}`}
+          aria-hidden="true"
+        />
+        {navItems.map((item, idx) => (
+          <div
+            key={item.to}
+            ref={(el) => {
+              itemRefs.current[idx] = el;
+            }}
+            className="sidebar__item-wrapper"
+          >
             <NavLink
               to={item.to}
               end={item.end}
               className={({ isActive }) =>
-                `sidebar__link ${isActive ? 'sidebar__link--active' : ''}`
+                `sidebar__link ${item.to === '/favourites' ? 'sidebar__link--favourites' : ''} ${
+                  isActive ? 'sidebar__link--active' : ''
+                }`.trim()
               }
               aria-label={item.label}
             >

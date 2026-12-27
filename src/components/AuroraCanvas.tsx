@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { usePlayerStore } from '../features/player/playerStore';
 import { useAppearanceSettingsStore } from '../features/settings/appearanceSettingsStore';
 import { useWindowFreezeStore, getIsWindowFrozen } from '../lib/windowFreezeStore';
-import { sampleByteFrequencyData } from '../features/player/audioService';
+import { sampleAudioBands } from '../features/player/audioService';
 
 interface AuroraCanvasProps {
   className?: string;
@@ -16,7 +16,7 @@ void main() {
 `;
 
 const FRAG_SHADER_SOURCE = `
-precision highp float;
+precision mediump float;
 
 uniform vec2 u_resolution;
 uniform float u_time;
@@ -118,6 +118,11 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
   const enableVisualEffects = useAppearanceSettingsStore((s) => s.enableVisualEffects);
+  const isPlayingRef = useRef(isPlaying);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
 
   useEffect(() => {
     if (!enableVisualEffects) return;
@@ -128,15 +133,19 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
     try {
       gl = canvas.getContext('webgl', {
         alpha: true,
-        antialias: true,
+        antialias: false,
+        depth: false,
+        stencil: false,
         premultipliedAlpha: false,
+        // Kept true so SilaZvukaHero can sample the WebGL canvas via drawImage without black/empty frames
+        preserveDrawingBuffer: true,
       });
     } catch {
       gl = null;
     }
 
     if (!gl) {
-      return fallbackRender2D(canvas, () => isPlaying);
+      return fallbackRender2D(canvas, () => isPlayingRef.current);
     }
 
     const vertShader = createShader(gl, gl.VERTEX_SHADER, VERT_SHADER_SOURCE);
@@ -192,9 +201,11 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
 
     const resize = () => {
       if (!canvas || !gl) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
-      const width = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-      const height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      // Soft aurora curtains upscale cleanly via GPU bilinear filtering;
+      // 0.45x scale cuts fragment shader pixel count by ~5x.
+      const scale = 0.45;
+      const width = Math.max(1, Math.floor(canvas.clientWidth * scale));
+      const height = Math.max(1, Math.floor(canvas.clientHeight * scale));
       if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
@@ -202,10 +213,25 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
       }
     };
 
+    const ro = new ResizeObserver(() => resize());
+    ro.observe(canvas);
     window.addEventListener('resize', resize);
     resize();
 
     let isRunning = true;
+    let cachedColor1: [number, number, number] = [112 / 255, 220 / 255, 85 / 255];
+    let cachedColor2: [number, number, number] = [56 / 255, 239 / 255, 125 / 255];
+    let lastColorRead = 0;
+
+    const refreshColors = (now: number) => {
+      if (now - lastColorRead < 400) return;
+      lastColorRead = now;
+      const style = document.documentElement.style;
+      const rgb1Str = style.getPropertyValue('--wave-mood-rgb') || '112, 220, 85';
+      const rgb2Str = style.getPropertyValue('--aurora-secondary-rgb') || '56, 239, 125';
+      cachedColor1 = parseRgb(rgb1Str, [112 / 255, 220 / 255, 85 / 255]);
+      cachedColor2 = parseRgb(rgb2Str, [56 / 255, 239 / 255, 125 / 255]);
+    };
 
     const render = (now: number) => {
       // Freeze rendering completely when window is minimized or hidden
@@ -220,8 +246,13 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
         return;
       }
 
-      // ≥75 FPS cap (11ms) to keep 75Hz+ butter-smooth while preventing runaway 240Hz/360Hz
-      if (now - lastFrameTime < 11) {
+      // Throttle: ~60 FPS when focused & playing (clean 60Hz vsync), ~30 FPS when paused, ~10 FPS when unfocused
+      const targetInterval = !document.hasFocus()
+        ? 100
+        : isPlayingRef.current
+          ? 15
+          : 32;
+      if (now - lastFrameTime < targetInterval) {
         animId = requestAnimationFrame(render);
         return;
       }
@@ -230,36 +261,30 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
       const dt = Math.min((now - lastTime) / 1000, 0.1);
       lastTime = now;
 
-      accumulatedTime += dt * (isPlaying ? 1.0 : 0.45);
+      accumulatedTime += dt * (isPlayingRef.current ? 1.0 : 0.45);
 
       // Live audio analysis — dynamic baseline so only transient excess reaches the shader
       let hasReal = false;
-      if (sampleByteFrequencyData(freqArray)) {
-        let sum = 0;
-        for (let i = 1; i < 28; i++) sum += freqArray[i];
-        if (sum > 80) {
-          hasReal = true;
-          const rawBass = (freqArray[1] + freqArray[2] + freqArray[3] + freqArray[4]) / (4 * 255);
-          const rawMid =
-            (freqArray[5] + freqArray[6] + freqArray[7] + freqArray[8] + freqArray[9] +
-             freqArray[10] + freqArray[11] + freqArray[12] + freqArray[13] + freqArray[14]) /
-            (10 * 255);
-          const rawEnergy = rawBass * 0.6 + rawMid * 0.4;
+      const bands = sampleAudioBands(freqArray);
+      if (bands) {
+        hasReal = true;
+        const rawBass = bands.bass;
+        const rawMid = bands.mid;
+        const rawEnergy = rawBass * 0.6 + rawMid * 0.4;
 
-          const bUp = 0.004, bDown = 0.002;
-          baselineBass   += (rawBass   - baselineBass)   * (rawBass   > baselineBass   ? bUp : bDown);
-          baselineMid    += (rawMid    - baselineMid)    * (rawMid    > baselineMid    ? bUp : bDown);
-          baselineEnergy += (rawEnergy - baselineEnergy) * (rawEnergy > baselineEnergy ? bUp : bDown);
+        const bUp = 0.004, bDown = 0.002;
+        baselineBass   += (rawBass   - baselineBass)   * (rawBass   > baselineBass   ? bUp : bDown);
+        baselineMid    += (rawMid    - baselineMid)    * (rawMid    > baselineMid    ? bUp : bDown);
+        baselineEnergy += (rawEnergy - baselineEnergy) * (rawEnergy > baselineEnergy ? bUp : bDown);
 
-          const REL = 4.0;
-          const relBass   = Math.min(1, Math.max(0, rawBass   - baselineBass   * 0.80) * REL);
-          const relMid    = Math.min(1, Math.max(0, rawMid    - baselineMid    * 0.80) * REL);
-          const relEnergy = Math.min(1, Math.max(0, rawEnergy - baselineEnergy * 0.80) * REL);
+        const REL = 4.0;
+        const relBass   = Math.min(1, Math.max(0, rawBass   - baselineBass   * 0.80) * REL);
+        const relMid    = Math.min(1, Math.max(0, rawMid    - baselineMid    * 0.80) * REL);
+        const relEnergy = Math.min(1, Math.max(0, rawEnergy - baselineEnergy * 0.80) * REL);
 
-          smoothedBass   += (relBass   - smoothedBass)   * (relBass   > smoothedBass   ? 0.22 : 0.10);
-          smoothedMid    += (relMid    - smoothedMid)    * (relMid    > smoothedMid    ? 0.18 : 0.09);
-          smoothedEnergy += (relEnergy - smoothedEnergy) * (relEnergy > smoothedEnergy ? 0.20 : 0.10);
-        }
+        smoothedBass   += (relBass   - smoothedBass)   * (relBass   > smoothedBass   ? 0.22 : 0.10);
+        smoothedMid    += (relMid    - smoothedMid)    * (relMid    > smoothedMid    ? 0.18 : 0.09);
+        smoothedEnergy += (relEnergy - smoothedEnergy) * (relEnergy > smoothedEnergy ? 0.20 : 0.10);
       }
       if (!hasReal) {
         smoothedBass   *= 0.90; baselineBass   *= 0.998;
@@ -271,19 +296,12 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
       }
 
       if (gl && canvas) {
-        resize();
-
-        const rootStyle = getComputedStyle(document.documentElement);
-        const rgb1Str = rootStyle.getPropertyValue('--wave-mood-rgb') || '112, 220, 85';
-        const rgb2Str = rootStyle.getPropertyValue('--aurora-secondary-rgb') || '56, 239, 125';
-
-        const color1 = parseRgb(rgb1Str, [112 / 255, 220 / 255, 85 / 255]);
-        const color2 = parseRgb(rgb2Str, [56 / 255, 239 / 255, 125 / 255]);
+        refreshColors(now);
 
         gl.uniform2f(uResolution, canvas.width, canvas.height);
         gl.uniform1f(uTime, accumulatedTime);
-        gl.uniform3f(uColor1, color1[0], color1[1], color1[2]);
-        gl.uniform3f(uColor2, color2[0], color2[1], color2[2]);
+        gl.uniform3f(uColor1, cachedColor1[0], cachedColor1[1], cachedColor1[2]);
+        gl.uniform3f(uColor2, cachedColor2[0], cachedColor2[1], cachedColor2[2]);
         gl.uniform1f(uBass, smoothedBass);
         gl.uniform1f(uMid, smoothedMid);
         gl.uniform1f(uEnergy, smoothedEnergy);
@@ -310,6 +328,7 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
     return () => {
       unsub();
       cancelAnimationFrame(animId);
+      ro.disconnect();
       window.removeEventListener('resize', resize);
       if (gl) {
         gl.deleteProgram(program);
@@ -318,7 +337,7 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
         gl.deleteBuffer(positionBuffer);
       }
     };
-  }, [isPlaying, enableVisualEffects]);
+  }, [enableVisualEffects]);
 
   if (!enableVisualEffects) {
     return null;

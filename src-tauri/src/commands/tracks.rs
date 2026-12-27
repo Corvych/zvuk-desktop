@@ -61,6 +61,15 @@ pub async fn get_stream_url(
     state.api_client.get_stream_url(id, &quality).await
 }
 
+/// Probe exact stream codec/bitrate/sample rate metadata in the background.
+#[tauri::command]
+pub async fn probe_stream_url(
+    url: String,
+    state: State<'_, AppState>,
+) -> Result<crate::models::StreamMetadata, AppError> {
+    Ok(state.api_client.probe_stream_url(&url).await)
+}
+
 /// Get lyrics and synced subtitles for a track.
 #[tauri::command]
 pub async fn get_lyrics(

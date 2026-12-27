@@ -1,7 +1,9 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getUserPlaylists, getPlaylist, createPlaylist, type Playlist, type Track } from '../../../api';
-import { usePlayerStore } from '../../player/playerStore';
+import { beginPlayIntent, isPlayIntentCurrent, usePlayerStore } from '../../player/playerStore';
+import { showToast } from '../../../components/Toast';
+import { useShallow } from 'zustand/react/shallow';
 import { EditPlaylistModal } from './EditPlaylistModal';
 import { PlaylistCover } from './PlaylistCover';
 import { useAuthStore } from '../../auth/authStore';
@@ -13,7 +15,11 @@ export function PlaylistsPage() {
   const [loading, setLoading] = useState(true);
   const [editingPlaylist, setEditingPlaylist] = useState<Playlist | null>(null);
   const [editingTracks, setEditingTracks] = useState<Track[]>([]);
-  const { setQueue } = usePlayerStore();
+  const { setQueue } = usePlayerStore(
+    useShallow((s) => ({
+      setQueue: s.setQueue,
+    }))
+  );
   const currentUser = useAuthStore((s) => s.user);
   const checkIsOwner = usePlaylistModalStore((s) => s.checkIsOwner);
 
@@ -43,10 +49,12 @@ export function PlaylistsPage() {
 
   const handlePlayDirect = async (e: React.MouseEvent, playlist: Playlist) => {
     e.stopPropagation();
+    const intent = beginPlayIntent();
     try {
       const fullPlaylist = (!playlist.tracks || playlist.tracks.length === 0 || !playlist.track_ids)
         ? await getPlaylist(playlist.id)
         : playlist;
+      if (!isPlayIntentCurrent(intent)) return;
 
       if (fullPlaylist?.tracks && fullPlaylist.tracks.length > 0) {
         setQueue(fullPlaylist.tracks, 0, {
@@ -57,9 +65,13 @@ export function PlaylistsPage() {
           hasNext: (fullPlaylist.track_ids?.length ?? 0) > fullPlaylist.tracks.length,
           allTrackIds: fullPlaylist.track_ids ? fullPlaylist.track_ids.map(String) : undefined,
         });
+      } else {
+        showToast('В плейлисте нет доступных треков', 'info');
       }
     } catch (err) {
+      if (!isPlayIntentCurrent(intent)) return;
       console.error('[Playlists] Failed to play playlist:', err);
+      showToast('Не удалось загрузить плейлист', 'error');
     }
   };
 

@@ -81,8 +81,12 @@ impl AudioProxy {
     }
 
     fn format_wrapped_url(&self, target_url: &str) -> String {
-        let suffix = if target_url.contains(".m3u8") {
+        let lower = target_url.to_ascii_lowercase();
+        let path_part = lower.split('?').next().unwrap_or("");
+        let suffix = if path_part.contains(".m3u8") || lower.contains(".m3u8") {
             "/stream.m3u8"
+        } else if path_part.contains("/stream") && !path_part.contains(".mp4") && !path_part.contains(".m4s") {
+            "/media.mp3"
         } else {
             "/media"
         };
@@ -122,15 +126,25 @@ impl AudioProxy {
     async fn handle_connection(&self, mut socket: tokio::net::TcpStream) -> std::io::Result<()> {
         let mut buf = Vec::with_capacity(4096);
         let mut temp = [0u8; 2048];
-        loop {
-            let n = socket.read(&mut temp).await?;
-            if n == 0 {
-                return Ok(());
+        let header_read = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let n = socket.read(&mut temp).await?;
+                if n == 0 {
+                    return Ok::<bool, std::io::Error>(false);
+                }
+                buf.extend_from_slice(&temp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                    return Ok(true);
+                }
             }
-            buf.extend_from_slice(&temp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
-                break;
-            }
+        })
+        .await;
+
+        match header_read {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Ok(()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(()),
         }
 
         let req_str = String::from_utf8_lossy(&buf);
@@ -199,24 +213,43 @@ Connection: close\r\n\r\n";
             reqwest::Method::GET
         };
 
-        let mut req_builder = self
-            .http
-            .request(req_method.clone(), upstream_url.clone())
-            .header(reqwest::header::USER_AGENT, APP_USER_AGENT)
-            .header(reqwest::header::REFERER, "https://zvuk.com/")
-            .header(reqwest::header::ORIGIN, "https://zvuk.com");
+        let mut upstream_resp_opt = None;
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let mut req_builder = self
+                .http
+                .request(req_method.clone(), upstream_url.clone())
+                .header(reqwest::header::USER_AGENT, APP_USER_AGENT)
+                .header(reqwest::header::REFERER, "https://zvuk.com/")
+                .header(reqwest::header::ORIGIN, "https://zvuk.com");
 
-        if let Some(ref rng) = range_header {
-            req_builder = req_builder.header(reqwest::header::RANGE, rng);
+            if let Some(ref rng) = range_header {
+                req_builder = req_builder.header(reqwest::header::RANGE, rng);
+            }
+
+            match req_builder.send().await {
+                Ok(r) => {
+                    upstream_resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt == 0 {
+                        continue;
+                    }
+                }
+            }
         }
 
-        let mut upstream_resp = match req_builder.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                crate::api_client::ZvukApiClient::stream_debug_log(&format!(
-                    "[AudioProxy] Upstream fetch error for {}: {}",
-                    upstream_url, e
-                ));
+        let mut upstream_resp = match upstream_resp_opt {
+            Some(r) => r,
+            None => {
+                if let Some(e) = last_err {
+                    crate::api_client::ZvukApiClient::stream_debug_log(&format!(
+                        "[AudioProxy] Upstream fetch error for {}: {}",
+                        upstream_url, e
+                    ));
+                }
                 return write_simple_error(&mut socket, "502 Bad Gateway", "Upstream error").await;
             }
         };
@@ -228,7 +261,7 @@ Connection: close\r\n\r\n";
             guard.insert(host.to_ascii_lowercase());
         }
 
-        let content_type = upstream_resp
+        let raw_content_type = upstream_resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -245,7 +278,18 @@ Connection: close\r\n\r\n";
 
         let is_m3u8 = final_url.as_str().contains(".m3u8")
             || upstream_url.as_str().contains(".m3u8")
-            || content_type.to_ascii_lowercase().contains("mpegurl");
+            || raw_content_type.to_ascii_lowercase().contains("mpegurl");
+
+        let content_type = if !is_m3u8
+            && (raw_content_type.eq_ignore_ascii_case("application/octet-stream")
+                || raw_content_type.eq_ignore_ascii_case("binary/octet-stream"))
+            && (local_url.path().ends_with(".mp3")
+                || (upstream_url.path().contains("/stream") && !upstream_url.path().contains(".m4s") && !upstream_url.path().contains(".mp4")))
+        {
+            "audio/mpeg".to_string()
+        } else {
+            raw_content_type
+        };
 
         if status.is_success() && is_m3u8 && req_method == reqwest::Method::GET {
             let body_bytes = match upstream_resp.bytes().await {
@@ -302,9 +346,21 @@ Connection: close\r\n",
             return Ok(());
         }
 
-        while let Ok(Some(chunk)) = upstream_resp.chunk().await {
-            if socket.write_all(&chunk).await.is_err() {
-                break;
+        loop {
+            match upstream_resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if socket.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    crate::api_client::ZvukApiClient::stream_debug_log(&format!(
+                        "[AudioProxy] Stream chunk error for {}: {}",
+                        upstream_url, e
+                    ));
+                    break;
+                }
             }
         }
         Ok(())
@@ -428,4 +484,41 @@ fn percent_encode_component(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_mp3_and_m3u8_urls_with_expected_suffix() {
+        let proxy = AudioProxy::new(reqwest::Client::new());
+        if proxy.port == 0 {
+            return;
+        }
+        let mp3 = proxy.format_wrapped_url("https://cdn68.zvuk.com/track/123/streamhq?foo=1");
+        assert!(mp3.contains("/media.mp3?url="));
+        let hls = proxy.format_wrapped_url("https://cdn-hls-slicer.zvuk.com/drm2/track/123/master.m3u8");
+        assert!(hls.contains("/stream.m3u8?url="));
+    }
+
+    #[tokio::test]
+    async fn rewrites_m3u8_segments_preserving_key_uris() {
+        let proxy = AudioProxy::new(reqwest::Client::new());
+        let base = reqwest::Url::parse("https://cdn-hls-slicer.zvuk.com/drm2/track/1/level.m3u8").unwrap();
+        let m3u8 = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://zvuk.com/keyserver/api/v1/key?id=1\"\n#EXT-X-MAP:URI=\"init.mp4\"\nseg0.m4s\n";
+        let out = proxy.rewrite_m3u8(m3u8, &base).await;
+        assert!(out.contains("URI=\"https://zvuk.com/keyserver/api/v1/key?id=1\""));
+        assert!(out.contains("#EXT-X-MAP:URI=\"http://127.0.0.1:"));
+        assert!(out.contains("seg0.m4s"));
+        assert!(!out.ends_with("seg0.m4s\n") || out.contains("/media?url="));
+    }
+
+    #[tokio::test]
+    async fn allowlist_blocks_loopback_and_allows_zvuk_domains() {
+        let proxy = AudioProxy::new(reqwest::Client::new());
+        assert!(!proxy.is_allowed_target(&reqwest::Url::parse("http://127.0.0.1/test").unwrap()).await);
+        assert!(proxy.is_allowed_target(&reqwest::Url::parse("https://cdn68.zvuk.com/track/1/streamhq").unwrap()).await);
+        assert!(!proxy.is_allowed_target(&reqwest::Url::parse("https://evil.example.com/a").unwrap()).await);
+    }
 }

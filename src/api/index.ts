@@ -1,4 +1,5 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 
 export const isTauri = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -62,6 +63,14 @@ export interface StreamInfo {
   sample_rate?: number | null;
   bit_depth?: number | null;
   channels?: number | null;
+}
+
+export interface StreamMetadata {
+  codec: string;
+  bitrate: number | null;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  channels: number | null;
 }
 
 export interface Album {
@@ -240,6 +249,92 @@ export interface ListeningHistoryItem {
   track: Track;
 }
 
+export interface RecentItem {
+  id: string;
+  itemType:
+    | 'Artist'
+    | 'Podcast'
+    | 'Book'
+    | 'Playlist'
+    | 'FavoriteTracks'
+    | 'Release'
+    | 'RadioArtist'
+    | 'PersonalWave'
+    | 'RadioTrack'
+    | 'EditorialWave'
+    | 'RadioStation'
+    | string;
+  title: string;
+  subtitle: string | null;
+  imageUrl: string | null;
+  coverUrls?: string[] | null;
+  palette: string | null;
+  explicit: boolean;
+  lastListeningDttm?: string | null;
+  artistId?: string | null;
+  artists?: TrackArtist[];
+  isWave?: boolean | null;
+}
+
+// ─── User Statistics ────────────────────────────────────────────────────────
+
+export interface ListeningContentTypeStat {
+  contentType: 'MUSIC' | 'PODCAST' | 'AUDIOBOOK' | string;
+  listeningTime: number; // in minutes
+}
+
+export interface TopArtistStat {
+  id?: string | null;
+  title: string;
+  imageUrl?: string | null;
+  palette?: string | null;
+  listeningTime: number; // in minutes
+}
+
+export interface TopTrackStat {
+  id?: string | null;
+  title: string;
+  artistName?: string | null;
+  artistId?: string | null;
+  coverUrl?: string | null;
+  palette?: string | null;
+  duration?: number | null;
+  listeningTime: number; // in minutes
+}
+
+export interface TopGenreStat {
+  id?: string | null;
+  name: string;
+  rname?: string | null;
+  playlistId?: string | null;
+  listeningTime: number; // in minutes
+}
+
+export interface PlatformStatisticsData {
+  app: 'ALL' | 'APP' | 'DEVICES' | 'WEB' | 'AUTO' | 'OKKO' | string;
+  listeningStats: ListeningContentTypeStat[];
+  topArtistsStats: TopArtistStat[];
+  topTracksStats: TopTrackStat[];
+  topGenresStats: TopGenreStat[];
+  totalListeningTime: number; // in minutes
+}
+
+export interface PeriodStatisticsData {
+  period: 'WEEK' | 'MONTH' | 'YEAR' | string;
+  data: PlatformStatisticsData[];
+}
+
+export interface UserStatisticsSegment {
+  title: string;
+  subtitle?: string | null;
+}
+
+export interface UserStatisticsResponse {
+  updateDatetime?: string | null;
+  segment?: UserStatisticsSegment | null;
+  statistics: PeriodStatisticsData[];
+}
+
 
 // ─── API Functions ──────────────────────────────────────────────────────────
 
@@ -268,6 +363,9 @@ export const logout = () =>
 export const resetSberIdSession = () =>
   invoke<void>('reset_sber_id_session');
 
+export const getUserStatistics = () =>
+  invoke<UserStatisticsResponse | null>('get_user_statistics');
+
 // Tracks, Albums & Artists
 export const getTrack = (id: number) =>
   invoke<Track>('get_track', { id });
@@ -286,6 +384,9 @@ export const getArtistReleases = (id: number, cursor?: string, limit?: number) =
 
 export const getStreamUrl = (id: number, quality: string) =>
   invoke<StreamInfo>('get_stream_url', { id, quality });
+
+export const probeStreamUrl = (url: string) =>
+  invoke<StreamMetadata>('probe_stream_url', { url });
 
 export const logPlaybackDebug = (message: string) => {
   if (!isTauri()) return;
@@ -470,6 +571,9 @@ export const getTrackRadio = (
 export const getListeningHistory = (limit?: number, offset?: number) =>
   invoke<ListeningHistoryItem[]>('get_listening_history', { limit, offset });
 
+export const getListeningRecent = (limit?: number, offset?: number) =>
+  invoke<RecentItem[]>('get_listening_recent', { limit, offset });
+
 // Settings / Cache
 export const getCacheLimitMb = () =>
   invoke<number>('get_cache_limit_mb');
@@ -543,6 +647,18 @@ export const getDiscordStatus = () =>
 export const updateTaskbarPlayback = (isPlaying: boolean, canPrev: boolean, canNext: boolean) => {
   if (!isTauri()) return Promise.resolve();
   return invoke<void>('update_taskbar_playback', { isPlaying, canPrev, canNext }).catch(() => {});
+};
+
+export const setWindowTitle = async (title: string): Promise<void> => {
+  if (typeof document !== 'undefined') {
+    document.title = title;
+  }
+  if (!isTauri()) return;
+  try {
+    await getCurrentWindow().setTitle(title);
+  } catch {
+    await invoke<void>('window_set_title', { title }).catch(() => {});
+  }
 };
 
 export const downloadAndInstallUpdate = (url: string, filename?: string) =>

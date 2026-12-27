@@ -1,8 +1,10 @@
 import { useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
+import { getCurrent, onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { parseZvukLink, isRedirectLink, extractUrlFromText, type ParsedZvukLink } from '../utils/linkParser';
-import { getTrack } from '../api';
+import { getTrack, isTauri } from '../api';
 import { usePlayerStore } from '../features/player/playerStore';
 import { showToast } from '../components/Toast';
 
@@ -114,12 +116,14 @@ export function useClipboardPasteHandler() {
 
     window.addEventListener('paste', handlePaste);
 
-    // Also listen for deep links passed from OS or second instance
+    // 1. Listen for deep links passed from live second instance or OS
     let unlistenDeepLink: (() => void) | undefined;
+    let unlistenPluginDeepLink: (() => void) | undefined;
+
     listen<string[]>('deep-link-received', (event) => {
-      const args = (event.payload || []).slice(1);
+      const args = event.payload || [];
       for (const arg of args) {
-        if (arg.startsWith('-')) continue;
+        if (!arg || arg.startsWith('-')) continue;
         if (extractUrlFromText(arg) && /zvuk|onelink\.me/i.test(arg)) {
           processPastedText(arg);
           break;
@@ -129,9 +133,68 @@ export function useClipboardPasteHandler() {
       unlistenDeepLink = fn;
     });
 
+    if (isTauri()) {
+      onOpenUrl((urls) => {
+        for (const url of urls) {
+          if (url && extractUrlFromText(url)) {
+            processPastedText(url);
+            break;
+          }
+        }
+      }).then((fn) => {
+        unlistenPluginDeepLink = fn;
+      }).catch((e) => {
+        console.warn('[PasteHandler] onOpenUrl error:', e);
+      });
+
+      // 2. Check for cold-start pending deep links (app launched while closed)
+      const checkColdStartDeepLinks = async () => {
+        try {
+          // A. Check Rust pending deep link
+          const pending = await invoke<string | null>('take_pending_deep_link');
+          if (pending) {
+            console.log('[PasteHandler] Handled cold-start deep link from Rust:', pending);
+            await processPastedText(pending);
+            return;
+          }
+
+          // B. Check plugin-deep-link getCurrent()
+          const currentUrls = await getCurrent().catch(() => null);
+          if (currentUrls && currentUrls.length > 0) {
+            for (const url of currentUrls) {
+              if (url && extractUrlFromText(url)) {
+                console.log('[PasteHandler] Handled deep link from getCurrent():', url);
+                await processPastedText(url);
+                return;
+              }
+            }
+          }
+
+          // C. Fallback: check cli arguments
+          const cliArgs = await invoke<string[]>('get_cli_args').catch(() => []);
+          for (const arg of cliArgs) {
+            if (!arg || arg.startsWith('-')) continue;
+            if (extractUrlFromText(arg) && /zvuk|onelink\.me/i.test(arg)) {
+              console.log('[PasteHandler] Handled deep link from get_cli_args:', arg);
+              await processPastedText(arg);
+              return;
+            }
+          }
+        } catch (err) {
+          console.warn('[PasteHandler] Failed checking cold-start deep links:', err);
+        }
+      };
+
+      // Slight tick to ensure router/stores are initialized
+      setTimeout(() => {
+        void checkColdStartDeepLinks();
+      }, 250);
+    }
+
     return () => {
       window.removeEventListener('paste', handlePaste);
       if (unlistenDeepLink) unlistenDeepLink();
+      if (unlistenPluginDeepLink) unlistenPluginDeepLink();
     };
   }, [navigate, setQueue]);
 }

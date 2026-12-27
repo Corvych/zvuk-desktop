@@ -1,7 +1,7 @@
 {
   "name": "zvuk-desktop",
   "private": true,
-  "version": "0.0.7",
+  "version": "0.0.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,12 +9,17 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "type-check": "tsc --noEmit",
-    "version:set": "node scripts/set-version.mjs"
+    "version:set": "node scripts/set-version.mjs",
+    "ext:dev": "npm --prefix extension run dev",
+    "ext:build": "npm --prefix extension run build",
+    "ext:build:firefox": "npm --prefix extension run build:firefox",
+    "ext:zip": "npm --prefix extension run zip"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-deep-link": "^2.6.1",
     "@tauri-apps/plugin-opener": "^2",
+    "@uimaxbai/am-lyrics": "^1.11.2",
     "hls.js": "^1.7.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { usePlayerStore } from './playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { useDiscordSettingsStore } from '../settings/discordSettingsStore';
 import { updateDiscordActivity, getCoverUrl, type DiscordActivity } from '../../api';
 import { getIsWindowFrozen } from '../../lib/windowFreezeStore';
@@ -18,7 +19,13 @@ import { getIsWindowFrozen } from '../../lib/windowFreezeStore';
  *  - Button to listen on zvuk.com
  */
 export function useDiscordPresence() {
-  const { currentTrack, isPlaying, duration } = usePlayerStore();
+  const { currentTrack, isPlaying, duration } = usePlayerStore(
+    useShallow((s) => ({
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      duration: s.duration,
+    }))
+  );
   const { enabled, showPause, showButtons, syncWithBackend, checkStatus } = useDiscordSettingsStore();
 
   const lastTrackIdRef = useRef<number | string | null>(null);

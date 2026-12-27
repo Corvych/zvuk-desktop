@@ -255,9 +255,17 @@ export function parseLyrics(rawLyrics: string, isSynced: boolean): LyricLine[] {
 
       const spans = [...inner.matchAll(spanRegex)];
       if (spans.length > 0) {
-        const words: LyricWord[] = [];
-        let fullText = '';
+        interface ParsedSpan {
+          wStart: number;
+          wEnd: number;
+          wText: string;
+          hasLeadingSpace: boolean;
+          hasTrailingSpace: boolean;
+          startIdx: number;
+          endIdx: number;
+        }
 
+        const parsedSpans: ParsedSpan[] = [];
         for (let j = 0; j < spans.length; j++) {
           const sp = spans[j];
           const wStart = parseTtmlTime(sp[1]);
@@ -266,15 +274,41 @@ export function parseLyrics(rawLyrics: string, isSynced: boolean): LyricLine[] {
             : j < spans.length - 1
             ? parseTtmlTime(spans[j + 1][1])
             : lineEnd ?? wStart + 1.0;
-          const wText = sp[3].replace(/<[^>]+>/g, '').trim();
+          const rawInner = sp[3].replace(/<[^>]+>/g, '');
+          const wText = rawInner.trim();
           if (!wText) continue;
 
-          fullText += (fullText ? ' ' : '') + wText;
+          const startIdx = sp.index ?? 0;
+          parsedSpans.push({
+            wStart,
+            wEnd,
+            wText,
+            hasLeadingSpace: /^\s/.test(rawInner),
+            hasTrailingSpace: /\s$/.test(rawInner),
+            startIdx,
+            endIdx: startIdx + sp[0].length,
+          });
+        }
+
+        const words: LyricWord[] = [];
+        let fullText = '';
+
+        for (let j = 0; j < parsedSpans.length; j++) {
+          const curr = parsedSpans[j];
+          const next = j < parsedSpans.length - 1 ? parsedSpans[j + 1] : null;
+          const between = next
+            ? inner.slice(curr.endIdx, next.startIdx).replace(/<[^>]+>/g, '')
+            : '';
+          const hasSpaceAfter =
+            next !== null &&
+            (curr.hasTrailingSpace || /\s/.test(between) || next.hasLeadingSpace);
+
+          fullText += curr.wText + (hasSpaceAfter ? ' ' : '');
           words.push({
-            text: wText,
-            time: wStart,
-            endTime: wEnd,
-            hasSpaceAfter: j < spans.length - 1 && !/[\u4e00-\u9fa5]/.test(wText),
+            text: curr.wText,
+            time: curr.wStart,
+            endTime: curr.wEnd,
+            hasSpaceAfter,
           });
         }
 
@@ -579,4 +613,35 @@ export function insertInstrumentalBreaks(lines: LyricLine[], minBreakDuration = 
 
   return withBreaks;
 }
+
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+
+/**
+ * Groups consecutive syllable tokens belonging to the same non-CJK word
+ * so they render, scale, and wrap as a single unbroken word.
+ */
+export function groupLyricWords(words: LyricWord[]): LyricWord[][] {
+  if (words.length === 0) return [];
+  const groups: LyricWord[][] = [];
+  let currentGroup: LyricWord[] = [words[0]];
+
+  for (let i = 1; i < words.length; i++) {
+    const prev = words[i - 1];
+    const curr = words[i];
+    const isSameWord =
+      !prev.hasSpaceAfter &&
+      !CJK_CHAR_RE.test(prev.text) &&
+      !CJK_CHAR_RE.test(curr.text);
+
+    if (isSameWord) {
+      currentGroup.push(curr);
+    } else {
+      groups.push(currentGroup);
+      currentGroup = [curr];
+    }
+  }
+  groups.push(currentGroup);
+  return groups;
+}
+
 

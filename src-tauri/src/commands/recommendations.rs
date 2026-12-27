@@ -1,7 +1,7 @@
 use crate::error::AppError;
 use crate::models::{
     ArtistRadioResult, FlowState, ListeningHistoryItem, MusicRecommendationItem,
-    PersonalWaveContentInput, PersonalWaveOptions, Track, TunerSettings,
+    PersonalWaveContentInput, PersonalWaveOptions, RecentItem, Track, TunerSettings,
 };
 use crate::state::AppState;
 use tauri::State;
@@ -107,5 +107,15 @@ pub async fn get_listening_history(
     state: State<'_, AppState>,
 ) -> Result<Vec<ListeningHistoryItem>, AppError> {
     state.api_client.get_listening_history(limit, offset).await
+}
+
+/// Fetch user recent items ("Недавнее") with rich mediaContent union.
+#[tauri::command]
+pub async fn get_listening_recent(
+    limit: Option<u32>,
+    offset: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<Vec<RecentItem>, AppError> {
+    state.api_client.get_listening_recent(limit, offset).await
 }
 

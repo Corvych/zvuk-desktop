@@ -22,26 +22,6 @@ import { useDislikesStore } from '../dislikes/dislikesStore';
  * any element with [contenteditable], so the user can type normally.
  */
 export function useHotkeys() {
-  const {
-    currentTrack,
-    isPlaying,
-    progress,
-    duration,
-    volume,
-    togglePlay,
-    seekTo,
-    nextTrack,
-    previousTrack,
-    setVolume,
-    toggleMute,
-    toggleShuffle,
-    cycleRepeat,
-    isFullscreenPlayerOpen,
-    openFullscreenPlayer,
-    closeFullscreenPlayer,
-    toggleSidePanel,
-    closeSidePanel,
-  } = usePlayerStore();
   const toggleLikeTrack = useFavouritesStore((s) => s.toggleLikeTrack);
   const toggleDislikeTrack = useDislikesStore((s) => s.toggleDislikeTrack);
 
@@ -53,18 +33,18 @@ export function useHotkeys() {
 
       // Esc — exit fullscreen player (handled even if focus was on a slider or input)
       if (code === 'Escape' || key === 'Escape' || key === 'Esc') {
-        const isFSOpen = isFullscreenPlayerOpen || usePlayerStore.getState().isFullscreenPlayerOpen;
+        const isFSOpen = usePlayerStore.getState().isFullscreenPlayerOpen;
         if (isFSOpen) {
           e.preventDefault();
           if (target && typeof target.blur === 'function') {
             target.blur();
           }
-          closeFullscreenPlayer();
+          usePlayerStore.getState().closeFullscreenPlayer();
           return;
         }
         if (usePlayerStore.getState().sidePanelTab) {
           e.preventDefault();
-          closeSidePanel();
+          usePlayerStore.getState().closeSidePanel();
           return;
         }
       }
@@ -85,6 +65,7 @@ export function useHotkeys() {
 
       // Space — play/pause (only if a track is loaded)
       if (code === 'Space' || key === ' ') {
+        const { currentTrack, togglePlay } = usePlayerStore.getState();
         if (!currentTrack) return;
         e.preventDefault();
         togglePlay();
@@ -93,6 +74,7 @@ export function useHotkeys() {
 
       // L — toggle like on current track
       if (code === 'KeyL' || key === 'l' || key === 'L' || key === 'д' || key === 'Д') {
+        const { currentTrack } = usePlayerStore.getState();
         if (!currentTrack) return;
         e.preventDefault();
         toggleLikeTrack(currentTrack.id);
@@ -101,6 +83,7 @@ export function useHotkeys() {
 
       // D — toggle dislike on current track
       if (code === 'KeyD' || key === 'd' || key === 'D' || key === 'в' || key === 'В') {
+        const { currentTrack } = usePlayerStore.getState();
         if (!currentTrack) return;
         e.preventDefault();
         toggleDislikeTrack(currentTrack.id);
@@ -110,13 +93,14 @@ export function useHotkeys() {
       // Q — toggle queue in side panel
       if (code === 'KeyQ' || key === 'q' || key === 'Q' || key === 'й' || key === 'Й') {
         e.preventDefault();
-        toggleSidePanel('queue');
+        usePlayerStore.getState().toggleSidePanel('queue');
         return;
       }
 
       // ArrowRight — seek forward / next track
       if (code === 'ArrowRight' || key === 'ArrowRight') {
         e.preventDefault();
+        const { currentTrack, progress, duration, seekTo, nextTrack } = usePlayerStore.getState();
         if (e.shiftKey) {
           nextTrack();
         } else {
@@ -129,6 +113,7 @@ export function useHotkeys() {
       // ArrowLeft — seek backward / prev track
       if (code === 'ArrowLeft' || key === 'ArrowLeft') {
         e.preventDefault();
+        const { currentTrack, progress, seekTo, previousTrack } = usePlayerStore.getState();
         if (e.shiftKey) {
           previousTrack();
         } else {
@@ -141,6 +126,7 @@ export function useHotkeys() {
       // ArrowUp — volume up
       if (code === 'ArrowUp' || key === 'ArrowUp') {
         e.preventDefault();
+        const { volume, setVolume } = usePlayerStore.getState();
         setVolume(Math.min(volume + 0.05, 1));
         return;
       }
@@ -148,6 +134,7 @@ export function useHotkeys() {
       // ArrowDown — volume down
       if (code === 'ArrowDown' || key === 'ArrowDown') {
         e.preventDefault();
+        const { volume, setVolume } = usePlayerStore.getState();
         setVolume(Math.max(volume - 0.05, 0));
         return;
       }
@@ -155,26 +142,28 @@ export function useHotkeys() {
       // M — toggle mute
       if (code === 'KeyM' || key === 'm' || key === 'M' || key === 'ь' || key === 'Ь') {
         e.preventDefault();
-        toggleMute();
+        usePlayerStore.getState().toggleMute();
         return;
       }
 
       // S — toggle shuffle
       if (code === 'KeyS' || key === 's' || key === 'S' || key === 'ы' || key === 'Ы') {
         e.preventDefault();
-        toggleShuffle();
+        usePlayerStore.getState().toggleShuffle();
         return;
       }
 
       // R — cycle repeat
       if (code === 'KeyR' || key === 'r' || key === 'R' || key === 'к' || key === 'К') {
         e.preventDefault();
-        cycleRepeat();
+        usePlayerStore.getState().cycleRepeat();
         return;
       }
 
       // F — toggle fullscreen player
       if (code === 'KeyF' || key === 'f' || key === 'F' || key === 'а' || key === 'А') {
+        const { currentTrack, isFullscreenPlayerOpen, openFullscreenPlayer, closeFullscreenPlayer } =
+          usePlayerStore.getState();
         if (!currentTrack) return;
         e.preventDefault();
         if (isFullscreenPlayerOpen) {
@@ -188,24 +177,5 @@ export function useHotkeys() {
 
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [
-    currentTrack,
-    isPlaying,
-    progress,
-    duration,
-    volume,
-    togglePlay,
-    seekTo,
-    nextTrack,
-    previousTrack,
-    setVolume,
-    toggleMute,
-    toggleShuffle,
-    cycleRepeat,
-    toggleLikeTrack,
-    toggleDislikeTrack,
-    isFullscreenPlayerOpen,
-    openFullscreenPlayer,
-    closeFullscreenPlayer,
-  ]);
+  }, [toggleLikeTrack, toggleDislikeTrack]);
 }

@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { searchAll, type SearchResults, type Track } from '../../../api';
 import { usePlayerStore } from '../../player/playerStore';
+import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { formatTime } from '../../../lib/formatters';
 import { ArtistLinks } from '../../../components/ArtistLinks';
@@ -15,7 +16,15 @@ export function SearchPage() {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResults | null>(null);
   const [loading, setLoading] = useState(false);
-  const { setQueue, currentTrack, isPlaying, togglePlay, startTrackRadio } = usePlayerStore();
+  const { setQueue, currentTrack, isPlaying, togglePlay, startTrackRadio } = usePlayerStore(
+    useShallow((s) => ({
+      setQueue: s.setQueue,
+      currentTrack: s.currentTrack,
+      isPlaying: s.isPlaying,
+      togglePlay: s.togglePlay,
+      startTrackRadio: s.startTrackRadio,
+    }))
+  );
   const isLiked = useFavouritesStore((s) => s.isLiked);
   const toggleLikeTrack = useFavouritesStore((s) => s.toggleLikeTrack);
 
