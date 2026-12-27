@@ -745,8 +745,8 @@ export const usePlayerStore = create<PlayerState>()(
         const skipped = typeof isSkipped === 'boolean' ? isSkipped : true;
         const waveTypeParam = waveMood?.discovery === 'favorite' ? 'FAVTRACKS' : null;
 
-        // Repeat current track seamlessly via playRevision bump without replenishing wave
-        if (repeat === 'one' && currentTrack) {
+        // Repeat current track only on natural track end; explicit manual skip still advances
+        if (repeat === 'one' && !skipped && currentTrack) {
           set((state) => ({
             progress: 0,
             seekTarget: null,
