@@ -95,26 +95,8 @@ export function TitleBar() {
         </button>
       </div>
 
-      {/* Search */}
-      <div className="titlebar__search">
-        <div className="search-bar">
-          <svg className="search-bar__icon" width="14" height="14" viewBox="0 0 16 16" fill="none">
-            <circle cx="7" cy="7" r="5" stroke="currentColor" strokeWidth="1.5"/>
-            <path d="M11 11L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
-          </svg>
-          <input
-            className="search-bar__input"
-            type="text"
-            placeholder="Искать треки, альбомы, исполнителей..."
-            onFocus={() => navigate('/search')}
-          />
-        </div>
-      </div>
-
       {/* Window Controls (hidden on macOS where native traffic lights are used) */}
-      {isMacOS ? (
-        <div style={{ width: '92px', flexShrink: 0 }} aria-hidden="true" />
-      ) : (
+      {!isMacOS && (
         <div className="titlebar__controls">
           <button
             className="titlebar__control-btn"
