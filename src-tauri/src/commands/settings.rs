@@ -135,3 +135,111 @@ pub fn save_discord_settings_to_file(rpc_settings: &crate::discord_rpc::DiscordR
     }
     Ok(())
 }
+
+pub fn get_background_service_enabled() -> bool {
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    if let Some(path) = get_settings_path() {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(enabled) = val.get("background_service_enabled").and_then(|v| v.as_bool()) {
+                    return enabled;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn set_background_service_enabled_in_file(enabled: bool) -> Result<(), String> {
+    if let Some(path) = get_settings_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let mut settings = serde_json::json!({});
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if val.is_object() {
+                    settings = val;
+                }
+            }
+        }
+
+        settings["background_service_enabled"] = serde_json::json!(enabled);
+
+        std::fs::write(&path, settings.to_string())
+            .map_err(|e| format!("Не удалось сохранить настройки фонового сервиса: {}", e))?;
+    }
+    Ok(())
+}
+
+pub fn get_saved_mini_shortcut() -> String {
+    if let Some(path) = get_settings_path() {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(shortcut) = val.get("mini_player_shortcut").and_then(|v| v.as_str()) {
+                    let trimmed = shortcut.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "Alt+Backquote".to_string()
+}
+
+pub fn save_mini_shortcut_to_file(shortcut: &str) {
+    if let Some(path) = get_settings_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let mut settings = serde_json::json!({});
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if val.is_object() {
+                    settings = val;
+                }
+            }
+        }
+
+        settings["mini_player_shortcut"] = serde_json::json!(shortcut);
+        let _ = std::fs::write(&path, settings.to_string());
+    }
+}
+
+pub fn get_mini_player_enabled() -> bool {
+    if let Some(path) = get_settings_path() {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(enabled) = val.get("mini_player_enabled").and_then(|v| v.as_bool()) {
+                    return enabled;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn save_mini_player_enabled_to_file(enabled: bool) {
+    if let Some(path) = get_settings_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let mut settings = serde_json::json!({});
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if val.is_object() {
+                    settings = val;
+                }
+            }
+        }
+
+        settings["mini_player_enabled"] = serde_json::json!(enabled);
+        let _ = std::fs::write(&path, settings.to_string());
+    }
+}

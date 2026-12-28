@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::models::{Album, ArtistDetail, ArtistReleasesPage, StreamInfo, Track};
+use crate::models::{Album, ArtistDetail, ArtistPopularTracksPage, ArtistReleasesPage, StreamInfo, Track};
 use crate::state::AppState;
 use tauri::State;
 
@@ -48,6 +48,17 @@ pub async fn get_artist_releases(
     state: State<'_, AppState>,
 ) -> Result<ArtistReleasesPage, AppError> {
     state.api_client.get_artist_releases(id, cursor, limit).await
+}
+
+/// Get paginated artist popular tracks with cursor.
+#[tauri::command]
+pub async fn get_artist_popular_tracks(
+    id: i64,
+    cursor: Option<String>,
+    limit: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<ArtistPopularTracksPage, AppError> {
+    state.api_client.get_artist_popular_tracks(id, cursor, limit).await
 }
 
 /// Resolve the stream URL for a track.

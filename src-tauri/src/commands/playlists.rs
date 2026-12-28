@@ -92,6 +92,14 @@ pub async fn get_editorial_playlists(
     state.api_client.get_editorial_playlists().await
 }
 
+/// Get "Подборки" playlists from Zvuk for home page.
+#[tauri::command]
+pub async fn get_editorial_collections(
+    state: State<'_, AppState>,
+) -> Result<Vec<Playlist>, AppError> {
+    state.api_client.get_editorial_collections().await
+}
+
 
 /// Create a new playlist.
 #[tauri::command]

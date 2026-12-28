@@ -73,8 +73,8 @@ export function useAudioReactive(targetRef?: React.RefObject<HTMLElement | null>
         return;
       }
 
-      // Throttle to ~60 FPS (15ms when focused for clean vsync, ~7 FPS when unfocused)
-      const throttleMs = document.hasFocus() ? 15 : 150;
+      // Throttle to ~60 FPS (15ms for clean vsync)
+      const throttleMs = 15;
       if (now - lastUpdate < throttleMs) {
         animId = requestAnimationFrame(tick);
         return;

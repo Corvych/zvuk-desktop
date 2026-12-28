@@ -10,8 +10,14 @@ import { useNativeAudioSettingsStore } from '../nativeAudioSettingsStore';
 import { useDiscordSettingsStore } from '../discordSettingsStore';
 import { useUpdateStore } from '../../updater/updateStore';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { invoke } from '@tauri-apps/api/core';
 import { getCacheLimitMb, setCacheLimitMb } from '../../../api';
 import { ProfileStatistics } from './ProfileStatistics';
+import {
+  DEFAULT_MINI_PLAYER_SHORTCUT,
+  formatShortcutLabel,
+  useMiniPlayerSettingsStore,
+} from '../../miniPlayer/miniPlayerSettingsStore';
 
 type SettingsTab = 'profile' | 'playback' | 'appearance' | 'integrations' | 'about';
 
@@ -145,7 +151,12 @@ export function SettingsPage() {
     );
   };
 
-  const { enableVisualEffects, setEnableVisualEffects } = useAppearanceSettingsStore();
+  const {
+    enableVisualEffects,
+    setEnableVisualEffects,
+    showAppleArtistLogos,
+    setShowAppleArtistLogos,
+  } = useAppearanceSettingsStore();
 
   const {
     enabled: discordEnabled,
@@ -561,6 +572,9 @@ export function SettingsPage() {
               </div>
             )}
           </section>
+
+          {/* Background Service & Autostart Section */}
+          <BackgroundServiceSettingsSection />
 
           {/* User Listening Statistics */}
           {user && <ProfileStatistics />}
@@ -998,7 +1012,20 @@ export function SettingsPage() {
                 showToast(val ? 'Визуальные эффекты включены' : 'Эко-режим включен (нагрузка на GPU снята)', 'info');
               }}
             />
+            <ToggleRow
+              label="Логотипы артистов из Apple Music"
+              description="Подгружать фирменный типографский логотип исполнителя в шапку страницы артиста вместо обычного текста"
+              checked={showAppleArtistLogos}
+              badge={showAppleArtistLogos ? 'Включено' : 'Выключено'}
+              onChange={(val) => {
+                setShowAppleArtistLogos(val);
+                showToast(val ? 'Логотипы артистов включены' : 'Логотипы артистов отключены', 'info');
+              }}
+            />
           </section>
+
+          {/* Mini Player Overlay Section */}
+          <MiniPlayerSettingsSection />
 
           {/* Extensibility notice card */}
           <div
@@ -1287,6 +1314,9 @@ export function SettingsPage() {
               </div>
             )}
           </section>
+
+          {/* Background Service & Autostart Section */}
+          <BackgroundServiceSettingsSection />
 
           {/* User Listening Statistics */}
           {user && <ProfileStatistics />}
@@ -1820,6 +1850,699 @@ function NativeAudioSettingsSection() {
             )}
           </div>
         )}
+      </div>
+    </section>
+  );
+}
+
+
+function BackgroundServiceSettingsSection() {
+  const [bgSettings, setBgSettings] = useState<{ enabled: boolean; is_dev: boolean }>({
+    enabled: false,
+    is_dev: import.meta.env.DEV,
+  });
+  const [isSavingBg, setIsSavingBg] = useState(false);
+
+  useEffect(() => {
+    invoke<{ enabled: boolean; is_dev: boolean }>('get_background_service_settings')
+      .then((res) => setBgSettings(res))
+      .catch(() => { });
+  }, []);
+
+  return (
+    <section
+      style={{
+        padding: '20px',
+        background: 'var(--bg-secondary)',
+        borderRadius: 'var(--radius-lg)',
+        border: '1px solid var(--border-subtle)',
+        opacity: bgSettings.is_dev ? 0.78 : 1,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' }}>
+        <h4 style={{ margin: 0 }}>Фоновый сервис и автозапуск</h4>
+        <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Системный трей</span>
+      </div>
+      <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '16px' }}>
+        Запускает лёгкий фоновый сервис при старте системы с иконкой в трее, слушает глобальный хоткей мини-плеера и позволяет воспроизводить музыку без раскрытия большого окна.
+      </p>
+
+      <ToggleRow
+        label="Запускать в фоне вместе с системой"
+        description={
+          bgSettings.is_dev
+            ? 'Отключено на dev-профиле, чтобы не регистрировать отладочную сборку в автозапуске системы'
+            : 'При закрытии главного окна приложение продолжит работать в системном трее'
+        }
+        checked={bgSettings.is_dev ? false : bgSettings.enabled}
+        badge={
+          bgSettings.is_dev
+            ? 'Отключено (dev)'
+            : bgSettings.enabled
+              ? 'Вкл'
+              : 'Выкл'
+        }
+        onChange={async (val) => {
+          if (bgSettings.is_dev) {
+            showToast('Фоновый сервис недоступен в режиме разработки (dev)', 'info');
+            return;
+          }
+          if (isSavingBg) return;
+          setIsSavingBg(true);
+          try {
+            const updated = await invoke<{ enabled: boolean; is_dev: boolean }>(
+              'set_background_service_enabled',
+              { enabled: val }
+            );
+            setBgSettings(updated);
+            showToast(
+              updated.enabled
+                ? 'Фоновый сервис и автозапуск включены'
+                : 'Фоновый сервис и автозапуск выключены',
+              'success'
+            );
+          } catch (err) {
+            showToast(
+              err instanceof Error ? err.message : String(err),
+              'error'
+            );
+          } finally {
+            setIsSavingBg(false);
+          }
+        }}
+      />
+    </section>
+  );
+}
+
+function MiniPlayerSettingsSection() {
+  const {
+    enabled,
+    shortcut,
+    style,
+    idleLyricsEnabled,
+    hasSeenGuide,
+    setEnabled,
+    setShortcut,
+    setStyle,
+    setIdleLyricsEnabled,
+    openGuide,
+  } = useMiniPlayerSettingsStore();
+  const [isRecording, setIsRecording] = useState(false);
+
+  useEffect(() => {
+    if (!isRecording) return;
+
+    const handleKeyDown = async (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.code === 'Escape') {
+        setIsRecording(false);
+        return;
+      }
+
+      if (
+        [
+          'ControlLeft',
+          'ControlRight',
+          'ShiftLeft',
+          'ShiftRight',
+          'AltLeft',
+          'AltRight',
+          'MetaLeft',
+          'MetaRight',
+        ].includes(e.code)
+      ) {
+        return;
+      }
+
+      const parts: string[] = [];
+      if (e.ctrlKey || e.metaKey) parts.push('CommandOrControl');
+      if (e.altKey) parts.push('Alt');
+      if (e.shiftKey) parts.push('Shift');
+
+      if (parts.length === 0) {
+        showToast('Добавьте модификатор (Ctrl, Alt или Shift)', 'info');
+        return;
+      }
+
+      let keyName = e.code;
+      if (keyName.startsWith('Key')) keyName = keyName.slice(3);
+      else if (keyName.startsWith('Digit')) keyName = keyName.slice(5);
+      else if (keyName === 'Space') keyName = 'Space';
+
+      parts.push(keyName);
+      const combo = parts.join('+');
+
+      setIsRecording(false);
+      const res = await setShortcut(combo);
+      if (res.ok) {
+        showToast(`Сочетание обновлено: ${formatShortcutLabel(combo)}`, 'success');
+      } else {
+        showToast(res.error || 'Не удалось назначить сочетание', 'error');
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [isRecording, setShortcut]);
+
+  return (
+    <section
+      style={{
+        padding: '20px',
+        background: 'var(--bg-secondary)',
+        borderRadius: 'var(--radius-lg)',
+        border: '1px solid var(--border-subtle)',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' }}>
+        <h4 style={{ margin: 0 }}>Мини-плеер (оверлей)</h4>
+        <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Окно поверх всех окон</span>
+      </div>
+      <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '16px' }}>
+        Компактный плавающий плеер, который можно вызвать из любого приложения глобальным сочетанием клавиш.
+      </p>
+
+      <div
+        style={{
+          padding: '14px',
+          marginBottom: '10px',
+          background: 'var(--bg-card)',
+          borderRadius: 'var(--radius-md)',
+          border: '1px solid var(--border-subtle)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '12px',
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ flex: '1 1 260px', minWidth: 0 }}>
+          <ToggleRow
+            label="Включить мини-плеер"
+            description="Регистрирует глобальное сочетание клавиш и позволяет вызывать плавающий плеер поверх всех окон"
+            checked={enabled}
+            badge={enabled ? 'Вкл' : 'Выкл'}
+            onChange={async (val) => {
+              const res = await setEnabled(val);
+              if (res.ok) {
+                showToast(val ? 'Мини-плеер включён' : 'Мини-плеер отключён', 'info');
+              } else {
+                showToast(res.error || 'Не удалось изменить состояние мини-плеера', 'error');
+              }
+            }}
+          />
+        </div>
+
+        {hasSeenGuide && (
+          <button
+            type="button"
+            className="btn btn--secondary"
+            style={{ padding: '7px 12px', fontSize: '12px', flexShrink: 0 }}
+            onClick={openGuide}
+          >
+            Как пользоваться
+          </button>
+        )}
+      </div>
+
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '12px',
+          flexWrap: 'wrap',
+          padding: '12px 14px',
+          background: 'var(--bg-card)',
+          borderRadius: 'var(--radius-md)',
+          border: '1px solid var(--border-subtle)',
+          opacity: enabled ? 1 : 0.45,
+          pointerEvents: enabled ? 'auto' : 'none',
+          transition: 'opacity 0.15s ease',
+        }}
+      >
+        <div>
+          <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--text-primary)' }}>
+            Глобальное сочетание клавиш
+          </div>
+          <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
+            {isRecording
+              ? 'Нажмите новую комбинацию (например Alt + ~) или Esc для отмены'
+              : `Текущее: ${formatShortcutLabel(shortcut)}`}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            type="button"
+            className="btn btn--secondary"
+            style={{ padding: '7px 12px', fontSize: '12px' }}
+            onClick={() => setIsRecording((v) => !v)}
+          >
+            {isRecording ? 'Ожидание клавиш…' : 'Изменить'}
+          </button>
+
+          {shortcut !== DEFAULT_MINI_PLAYER_SHORTCUT && (
+            <button
+              type="button"
+              className="btn btn--ghost"
+              style={{ padding: '7px 10px', fontSize: '12px' }}
+              onClick={async () => {
+                const res = await setShortcut(DEFAULT_MINI_PLAYER_SHORTCUT);
+                if (res.ok) showToast('Сочетание сброшено на Alt + ~', 'info');
+              }}
+            >
+              Сбросить
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="btn btn--primary"
+            style={{ padding: '7px 12px', fontSize: '12px' }}
+            disabled={!enabled}
+            onClick={() => void invoke('toggle_mini_player')}
+          >
+            Открыть / Скрыть
+          </button>
+        </div>
+      </div>
+
+      <div
+        style={{
+          padding: '14px',
+          marginTop: '10px',
+          background: 'var(--bg-card)',
+          borderRadius: 'var(--radius-md)',
+          border: '1px solid var(--border-subtle)',
+          opacity: enabled ? 1 : 0.45,
+          pointerEvents: enabled ? 'auto' : 'none',
+          transition: 'opacity 0.15s ease',
+        }}
+      >
+        <ToggleRow
+          label="Переключать на текст через 4 секунды неактивности"
+          description="При потере фокуса и наличии синхронизированного текста мини-плеер автоматически покажет текущую строку"
+          checked={idleLyricsEnabled}
+          badge={idleLyricsEnabled ? 'Вкл' : 'Выкл'}
+          onChange={(val) => {
+            setIdleLyricsEnabled(val);
+            showToast(
+              val
+                ? 'Переключение на текст через 4 сек включено'
+                : 'Переключение на текст при неактивности выключено',
+              'info'
+            );
+          }}
+        />
+      </div>
+
+      <div
+        style={{
+          padding: '14px',
+          marginTop: '10px',
+          background: 'var(--bg-card)',
+          borderRadius: 'var(--radius-md)',
+          border: '1px solid var(--border-subtle)',
+          opacity: enabled ? 1 : 0.45,
+          pointerEvents: enabled ? 'auto' : 'none',
+          transition: 'opacity 0.15s ease',
+        }}
+      >
+        <div style={{ marginBottom: '12px' }}>
+          <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--text-primary)' }}>
+            Стиль мини-плеера
+          </div>
+          <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
+            Выберите внешний вид плавающего окна
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+            gap: '12px',
+          }}
+        >
+          {/* Classic schematic preview */}
+          <button
+            type="button"
+            onClick={() => setStyle('classic')}
+            style={{
+              textAlign: 'left',
+              padding: '12px',
+              borderRadius: 'var(--radius-md)',
+              background: style === 'classic' ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.02)',
+              border: style === 'classic'
+                ? '1.5px solid var(--accent, #00d074)'
+                : '1px solid var(--border-subtle)',
+              cursor: 'pointer',
+              transition: 'border-color 0.15s ease, background 0.15s ease',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+            }}
+          >
+            {/* Schematic wireframe: Blur */}
+            <div
+              style={{
+                position: 'relative',
+                width: '100%',
+                height: '76px',
+                borderRadius: '11px',
+                background: 'linear-gradient(120deg, rgba(24, 24, 34, 0.95), rgba(14, 14, 22, 0.95))',
+                border: '1px solid rgba(255, 255, 255, 0.12)',
+                overflow: 'hidden',
+                padding: '10px 12px 12px',
+                boxSizing: 'border-box',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+              }}
+            >
+              {/* Cover */}
+              <div
+                style={{
+                  width: '44px',
+                  height: '44px',
+                  borderRadius: '7px',
+                  background: 'rgba(255, 255, 255, 0.14)',
+                  flexShrink: 0,
+                }}
+              />
+              {/* Meta + controls */}
+              <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                  <div style={{ width: '58%', height: '7px', borderRadius: '4px', background: 'rgba(255, 255, 255, 0.72)' }} />
+                  <div style={{ width: '22%', height: '5px', borderRadius: '3px', background: 'rgba(255, 255, 255, 0.28)' }} />
+                </div>
+                <div style={{ width: '38%', height: '5px', borderRadius: '3px', background: 'rgba(255, 255, 255, 0.34)' }} />
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '3px' }}>
+                  <div style={{ display: 'flex', gap: '5px' }}>
+                    <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: 'rgba(255, 255, 255, 0.3)' }} />
+                    <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: 'rgba(255, 255, 255, 0.22)' }} />
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <div style={{ width: '7px', height: '7px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.5)' }} />
+                    <div style={{ width: '16px', height: '16px', borderRadius: '50%', background: 'rgba(255, 255, 255, 0.9)' }} />
+                    <div style={{ width: '7px', height: '7px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.5)' }} />
+                  </div>
+                  <div style={{ width: '16px', height: '4px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.28)' }} />
+                </div>
+              </div>
+              {/* Bottom progress bar */}
+              <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: '3px', background: 'rgba(255, 255, 255, 0.1)' }}>
+                <div style={{ width: '55%', height: '100%', background: '#ffffff' }} />
+              </div>
+            </div>
+
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  Blur
+                </span>
+                {style === 'classic' && (
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--accent, #00d074)' }}>
+                    Активен
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                Компактный плеер стандартного стиля
+              </div>
+            </div>
+          </button>
+
+          {/* OriginOS 6 schematic preview */}
+          <button
+            type="button"
+            onClick={() => setStyle('originos6')}
+            style={{
+              textAlign: 'left',
+              padding: '12px',
+              borderRadius: 'var(--radius-md)',
+              background: style === 'originos6' ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.02)',
+              border: style === 'originos6'
+                ? '1.5px solid var(--accent, #00d074)'
+                : '1px solid var(--border-subtle)',
+              cursor: 'pointer',
+              transition: 'border-color 0.15s ease, background 0.15s ease',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+            }}
+          >
+            {/* Schematic wireframe: OriginOS 6 */}
+            <div
+              style={{
+                position: 'relative',
+                width: '100%',
+                height: '76px',
+                borderRadius: '15px',
+                background: '#07070a',
+                border: '1px solid rgba(255, 255, 255, 0.1)',
+                overflow: 'hidden',
+                padding: '9px 12px 8px',
+                boxSizing: 'border-box',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+              }}
+            >
+              {/* Dual-crest Monet gradient glow */}
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  background:
+                    'radial-gradient(60% 65% at 28% 105%, rgba(0, 208, 116, 0.52) 0%, transparent 72%), radial-gradient(60% 65% at 72% 105%, rgba(56, 152, 255, 0.48) 0%, transparent 72%)',
+                  pointerEvents: 'none',
+                }}
+              />
+              {/* Top row: cover + title/artist */}
+              <div style={{ position: 'relative', zIndex: 1, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div
+                  style={{
+                    width: '26px',
+                    height: '26px',
+                    borderRadius: '6px',
+                    background: 'rgba(255, 255, 255, 0.16)',
+                    flexShrink: 0,
+                  }}
+                />
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                  <div style={{ width: '48%', height: '6px', borderRadius: '3px', background: 'rgba(255, 255, 255, 0.85)' }} />
+                  <div style={{ width: '30%', height: '4.5px', borderRadius: '3px', background: 'rgba(255, 255, 255, 0.4)' }} />
+                </div>
+              </div>
+
+              {/* Middle row: time - bar - time */}
+              <div style={{ position: 'relative', zIndex: 1, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <div style={{ width: '16px', height: '4px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.35)' }} />
+                <div style={{ flex: 1, height: '3px', borderRadius: '999px', background: 'rgba(255, 255, 255, 0.16)', overflow: 'hidden' }}>
+                  <div style={{ width: '58%', height: '100%', background: '#ffffff', borderRadius: '999px' }} />
+                </div>
+                <div style={{ width: '16px', height: '4px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.35)' }} />
+              </div>
+
+              {/* Bottom row: white logo | prev, play, next | heart */}
+              <div style={{ position: 'relative', zIndex: 1, display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center' }}>
+                <div style={{ width: '11px', height: '11px', borderRadius: '3px', background: 'rgba(255, 255, 255, 0.88)', justifySelf: 'start' }} />
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', justifySelf: 'center' }}>
+                  <div style={{ width: '7px', height: '7px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.8)' }} />
+                  <div style={{ width: '9px', height: '10px', borderRadius: '2px', background: '#ffffff' }} />
+                  <div style={{ width: '7px', height: '7px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.8)' }} />
+                </div>
+                <div style={{ width: '9px', height: '9px', borderRadius: '50%', background: 'rgba(255, 255, 255, 0.45)', justifySelf: 'end' }} />
+              </div>
+            </div>
+
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  OriginOS 6 (vivo)
+                </span>
+                {style === 'originos6' && (
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--accent, #00d074)' }}>
+                    Активен
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                Тёмная карточка с плавным ритмичным свечением
+              </div>
+            </div>
+          </button>
+
+          {/* OneUI 9 schematic preview */}
+          <button
+            type="button"
+            onClick={() => setStyle('oneui9')}
+            style={{
+              textAlign: 'left',
+              padding: '12px',
+              borderRadius: 'var(--radius-md)',
+              background: style === 'oneui9' ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.02)',
+              border: style === 'oneui9'
+                ? '1.5px solid var(--accent, #00d074)'
+                : '1px solid var(--border-subtle)',
+              cursor: 'pointer',
+              transition: 'border-color 0.15s ease, background 0.15s ease',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+            }}
+          >
+            {/* Schematic wireframe: OneUI 9 */}
+            <div
+              style={{
+                position: 'relative',
+                width: '100%',
+                height: '76px',
+                borderRadius: '15px',
+                background: 'linear-gradient(135deg, rgba(64, 72, 108, 0.55) 0%, rgba(20, 22, 32, 0.92) 100%)',
+                border: '1px solid rgba(255, 255, 255, 0.14)',
+                overflow: 'hidden',
+                padding: '8px 11px 7px',
+                boxSizing: 'border-box',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+              }}
+            >
+              {/* Top row: Zvuk badge | Options pill */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <div style={{ width: '8px', height: '8px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.85)' }} />
+                  <div style={{ width: '22px', height: '4px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.7)' }} />
+                </div>
+                <div style={{ width: '32px', height: '10px', borderRadius: '999px', background: 'rgba(255, 255, 255, 0.2)' }} />
+              </div>
+
+              {/* Meta */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                <div style={{ width: '42%', height: '5.5px', borderRadius: '3px', background: 'rgba(255, 255, 255, 0.9)' }} />
+                <div style={{ width: '28%', height: '4px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.5)' }} />
+              </div>
+
+              {/* Wave progress */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                <div style={{ width: '52%', height: '5px', borderRadius: '999px', background: 'rgba(224, 219, 255, 0.88)' }} />
+                <div style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#ebe7ff', marginLeft: '-3px' }} />
+                <div style={{ flex: 1, height: '2px', borderRadius: '999px', background: 'rgba(255, 255, 255, 0.26)' }} />
+              </div>
+
+              {/* Bottom controls */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 6px' }}>
+                <div style={{ width: '7px', height: '7px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.65)' }} />
+                <div style={{ width: '6px', height: '6px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.85)' }} />
+                <div style={{ width: '8px', height: '9px', borderRadius: '2px', background: '#ffffff' }} />
+                <div style={{ width: '6px', height: '6px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.85)' }} />
+                <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#ffffff' }} />
+              </div>
+            </div>
+
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  OneUI 9 (Samsung)
+                </span>
+                {style === 'oneui9' && (
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--accent, #00d074)' }}>
+                    Активен
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                Обложка на весь фон с аудиореактивной волной
+              </div>
+            </div>
+          </button>
+
+          {/* Material Design 3 Expressive (Pixel) schematic preview */}
+          <button
+            type="button"
+            onClick={() => setStyle('m3expressive')}
+            style={{
+              textAlign: 'left',
+              padding: '12px',
+              borderRadius: 'var(--radius-md)',
+              background: style === 'm3expressive' ? 'rgba(255, 255, 255, 0.06)' : 'rgba(255, 255, 255, 0.02)',
+              border: style === 'm3expressive'
+                ? '1.5px solid var(--accent, #00d074)'
+                : '1px solid var(--border-subtle)',
+              cursor: 'pointer',
+              transition: 'border-color 0.15s ease, background 0.15s ease',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+            }}
+          >
+            {/* Schematic wireframe: M3 Expressive */}
+            <div
+              style={{
+                position: 'relative',
+                width: '100%',
+                height: '76px',
+                borderRadius: '15px',
+                background: 'linear-gradient(135deg, rgba(64, 58, 36, 0.8) 0%, rgba(26, 24, 17, 0.96) 100%)',
+                border: '1px solid rgba(255, 255, 255, 0.14)',
+                overflow: 'hidden',
+                padding: '8px 11px 7px',
+                boxSizing: 'border-box',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+              }}
+            >
+              {/* Top row: logo | Options pill */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ width: '11px', height: '11px', borderRadius: '50%', background: 'rgba(239, 230, 173, 0.85)' }} />
+                <div style={{ width: '36px', height: '11px', borderRadius: '999px', background: '#efe6ad' }} />
+              </div>
+
+              {/* Middle row: meta + squircle play button */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                  <div style={{ width: '58%', height: '5.5px', borderRadius: '3px', background: 'rgba(255, 255, 255, 0.92)' }} />
+                  <div style={{ width: '38%', height: '4px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.55)' }} />
+                </div>
+                <div style={{ width: '22px', height: '17px', borderRadius: '6px', background: '#efe6ad' }} />
+              </div>
+
+              {/* Bottom row: prev | squiggle bar | next | shuffle | plus */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <div style={{ width: '6px', height: '6px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.85)' }} />
+                <div style={{ flex: 1, height: '2.5px', borderRadius: '999px', background: 'rgba(255, 255, 255, 0.35)', position: 'relative' }}>
+                  <div style={{ width: '48%', height: '100%', background: '#ffffff', borderRadius: '999px' }} />
+                </div>
+                <div style={{ width: '6px', height: '6px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.85)' }} />
+                <div style={{ width: '6px', height: '6px', borderRadius: '2px', background: 'rgba(255, 255, 255, 0.65)' }} />
+                <div style={{ width: '7px', height: '7px', borderRadius: '50%', border: '1.5px solid rgba(255, 255, 255, 0.85)' }} />
+              </div>
+            </div>
+
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  Material Design 3 Expressive (Pixel)
+                </span>
+                {style === 'm3expressive' && (
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--accent, #00d074)' }}>
+                    Активен
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                Волнистый прогресс-бар и кнопка-сквиркл в стиле Pixel
+              </div>
+            </div>
+          </button>
+        </div>
       </div>
     </section>
   );

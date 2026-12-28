@@ -89,6 +89,14 @@ pub async fn tune_flow(
     state.api_client.tune_flow(&session_id, &settings).await
 }
 
+/// Fetch companion stream/shortcut cards for the Home page ("Потоки").
+#[tauri::command]
+pub async fn get_companion(
+    state: State<'_, AppState>,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    state.api_client.get_companion().await
+}
+
 /// Fetch dynamic block music recommendations ("Рекомендуем послушать").
 #[tauri::command]
 pub async fn get_music_recommendations(

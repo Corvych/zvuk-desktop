@@ -12,6 +12,7 @@ interface ArtistLinksProps {
   artistName?: string | null;
   className?: string;
   style?: React.CSSProperties;
+  onNavigate?: () => void;
 }
 
 export function ArtistLinks({
@@ -20,6 +21,7 @@ export function ArtistLinks({
   artistName,
   className,
   style,
+  onNavigate,
 }: ArtistLinksProps) {
   const navigate = useNavigate();
 
@@ -33,6 +35,7 @@ export function ArtistLinks({
               className="artist-link"
               onClick={(e) => {
                 e.stopPropagation();
+                onNavigate?.();
                 navigate(`/artist/${a.id}`);
               }}
               title={a.name}
@@ -54,6 +57,7 @@ export function ArtistLinks({
           className="artist-link"
           onClick={(e) => {
             e.stopPropagation();
+            onNavigate?.();
             navigate(`/artist/${artistId}`);
           }}
           title={artistName}

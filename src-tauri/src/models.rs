@@ -299,6 +299,14 @@ pub struct RelatedArtist {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ArtistPopularTracksPage {
+    pub tracks: Vec<Track>,
+    pub has_more_tracks: bool,
+    pub end_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ArtistDetail {
     pub id: i64,
     pub title: String,
@@ -308,6 +316,8 @@ pub struct ArtistDetail {
     pub genres: Vec<ArtistGenre>,
     pub likes_count: Option<u64>,
     pub popular_tracks: Vec<Track>,
+    pub has_more_popular_tracks: bool,
+    pub popular_tracks_end_cursor: Option<String>,
     pub all_track_ids: Vec<i64>,
     pub actual_release: Option<ArtistRelease>,
     pub releases: Vec<ArtistRelease>,
@@ -403,6 +413,14 @@ pub struct PersonalWaveOptions {
     pub popular: Option<serde_json::Value>,
     #[serde(default)]
     pub mood: Option<String>,
+    #[serde(default)]
+    pub situation: Option<serde_json::Value>,
+    #[serde(default)]
+    pub language: Option<serde_json::Value>,
+    #[serde(default)]
+    pub genre: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

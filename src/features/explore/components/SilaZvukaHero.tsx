@@ -37,6 +37,8 @@ export function SilaZvukaHero() {
     waveArtist,
     waveTrack,
     waveMood,
+    waveShortcutTitle,
+    waveColors,
     waveOptions,
     setWaveMood,
     togglePlay,
@@ -44,7 +46,6 @@ export function SilaZvukaHero() {
     startArtistWave,
     startTrackWave,
     setWaveOptions,
-    nextTrack,
   } = usePlayerStore(
     useShallow((s) => ({
       currentTrack: s.currentTrack,
@@ -54,6 +55,8 @@ export function SilaZvukaHero() {
       waveArtist: s.waveArtist,
       waveTrack: s.waveTrack,
       waveMood: s.waveMood,
+      waveShortcutTitle: s.waveShortcutTitle,
+      waveColors: s.waveColors,
       waveOptions: s.waveOptions,
       setWaveMood: s.setWaveMood,
       togglePlay: s.togglePlay,
@@ -61,16 +64,12 @@ export function SilaZvukaHero() {
       startArtistWave: s.startArtistWave,
       startTrackWave: s.startTrackWave,
       setWaveOptions: s.setWaveOptions,
-      nextTrack: s.nextTrack,
     }))
   );
 
   const [loading, setLoading] = useState(false);
   const [showTuner, setShowTuner] = useState(false);
-  const [showMenu, setShowMenu] = useState(false);
-  const [isPinned, setIsPinned] = useState(false);
   const [monetTheme, setMonetTheme] = useState<MonetTheme | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const playFillRef = useRef<HTMLSpanElement>(null);
   const pauseBar1Ref = useRef<HTMLSpanElement>(null);
   const pauseBar2Ref = useRef<HTMLSpanElement>(null);
@@ -107,21 +106,6 @@ export function SilaZvukaHero() {
       setMonetTheme(null);
     }
   }, [waveType, waveArtist, waveTrack, isFavoriteFlow]);
-
-  // Close more menu when clicking outside
-  useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setShowMenu(false);
-      }
-    }
-    if (showMenu) {
-      document.addEventListener('mousedown', handleClickOutside);
-    }
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-    };
-  }, [showMenu]);
 
   const handleStartWave = async (customOptions?: PersonalWaveOptions, forceRestart = false) => {
     if (loading) return;
@@ -480,13 +464,19 @@ export function SilaZvukaHero() {
             >
               <StreamStageBars
                 isPlaying={isPlaying}
-                color={monetTheme ? monetTheme.accentColor : '#ef4444'}
+                color={
+                  monetTheme
+                    ? monetTheme.accentColor
+                    : waveColors?.glowAccent || waveColors?.surfaceAccent || '#ef4444'
+                }
               />
               <span style={{ fontWeight: 600, color: '#FFFFFF' }}>{currentTrack?.title}</span>
               <span style={{ color: 'rgba(255,255,255,0.6)' }}>•</span>
               <span
                 style={{
-                  color: monetTheme ? monetTheme.accentColor : '#ef4444',
+                  color: monetTheme
+                    ? monetTheme.accentColor
+                    : waveColors?.glowAccent || waveColors?.surfaceAccent || '#ef4444',
                   transition: 'color 0.4s ease-out',
                 }}
               >
@@ -532,20 +522,68 @@ export function SilaZvukaHero() {
         </div>
       ) : (
         <div className="stream-stage__title-box">
-          <h1 className="stream-stage__line">Мой</h1>
-          <h1 className="stream-stage__line stream-stage__line--accent">персональный</h1>
-          <h1 className="stream-stage__line">поток</h1>
+          {waveType === 'personal' && waveShortcutTitle && waveShortcutTitle !== 'Мой поток' ? (
+            <>
+              <h1 className="stream-stage__line">Поток</h1>
+              <h1
+                className="stream-stage__line stream-stage__line--accent"
+                style={{
+                  color: waveColors?.glowAccent || waveColors?.surfaceAccent || '#70dc55',
+                  textShadow: `0 0 28px ${(waveColors?.glowAccent || waveColors?.surfaceAccent || '#70dc55')}88`,
+                  transition: 'color 0.4s ease-out, text-shadow 0.4s ease-out',
+                }}
+              >
+                {waveShortcutTitle}
+              </h1>
+            </>
+          ) : (
+            <>
+              <h1 className="stream-stage__line">Мой</h1>
+              <h1
+                className="stream-stage__line stream-stage__line--accent"
+                style={
+                  waveColors?.glowAccent
+                    ? {
+                      color: waveColors.glowAccent,
+                      textShadow: `0 0 28px ${waveColors.glowAccent}88`,
+                    }
+                    : undefined
+                }
+              >
+                персональный
+              </h1>
+              <h1 className="stream-stage__line">поток</h1>
+            </>
+          )}
 
           {/* Live track preview badge if streaming */}
           {isCurrentlyInWave && (
-            <div className="stream-stage__track-info">
+            <div
+              className="stream-stage__track-info"
+              style={
+                waveColors
+                  ? {
+                    borderColor: `${waveColors.glowAccent || waveColors.surfaceAccent || '#70dc55'}59`,
+                    boxShadow: `0 4px 20px ${(waveColors.surfaceAccent || waveColors.wavePlay || '#70dc55')}26`,
+                    transition: 'border-color 0.4s ease-out, box-shadow 0.4s ease-out',
+                  }
+                  : undefined
+              }
+            >
               <StreamStageBars
                 isPlaying={isPlaying}
-                color="#70dc55"
+                color={waveColors?.glowAccent || waveColors?.surfaceAccent || '#70dc55'}
               />
               <span style={{ fontWeight: 600, color: '#FFFFFF' }}>{currentTrack?.title}</span>
               <span style={{ color: 'rgba(255,255,255,0.6)' }}>•</span>
-              <span style={{ color: '#70dc55' }}>{currentTrack?.artist}</span>
+              <span
+                style={{
+                  color: waveColors?.glowAccent || waveColors?.surfaceAccent || '#70dc55',
+                  transition: 'color 0.4s ease-out',
+                }}
+              >
+                {currentTrack?.artist}
+              </span>
             </div>
           )}
         </div>
@@ -554,12 +592,13 @@ export function SilaZvukaHero() {
       {/* Bottom Controls Bar */}
       <div className="stream-stage__footer">
         <div className="stream-stage__left-btns">
-          {waveType === 'artist' || waveType === 'track' || isFavoriteFlow ? (
+          {waveType === 'artist' || waveType === 'track' || isFavoriteFlow || (waveType === 'personal' && waveShortcutTitle && waveShortcutTitle !== 'Мой поток') ? (
             <lg-button
               key="reset-flow"
-              className="stream-stage__lg-pill"
+              className="stream-stage__lg-pill stream-stage__lg-neutral"
               onClick={handleResetWave}
               title="Вернуться к персональному потоку"
+              backdrop="none"
               refraction="48"
               bezel="0.9"
               curvature="3.5"
@@ -574,8 +613,9 @@ export function SilaZvukaHero() {
               {/* Pill button: "Сбросить" */}
               <lg-button
                 key="reset-mood"
-                className="stream-stage__lg-pill"
+                className="stream-stage__lg-pill stream-stage__lg-neutral"
                 onClick={handleResetWave}
+                backdrop="none"
                 refraction="48"
                 bezel="0.9"
                 curvature="3.5"
@@ -586,12 +626,13 @@ export function SilaZvukaHero() {
                 Сбросить
               </lg-button>
 
-              {/* Pin button */}
+              {/* Tune wave button */}
               <lg-button
-                key="pin-wave"
-                className={`stream-stage__lg-circle ${isPinned ? 'stream-stage__lg-circle--active' : ''}`}
-                onClick={() => setIsPinned(!isPinned)}
-                title={isPinned ? 'Открепить волну' : 'Закрепить волну'}
+                key="tune-wave"
+                className={`stream-stage__lg-circle stream-stage__lg-neutral ${showTuner ? 'stream-stage__lg-circle--active' : ''}`}
+                onClick={() => setShowTuner(!showTuner)}
+                title="Настроить волну"
+                backdrop="none"
                 refraction="48"
                 bezel="0.9"
                 curvature="3.5"
@@ -603,14 +644,21 @@ export function SilaZvukaHero() {
                   width="18"
                   height="18"
                   viewBox="0 0 24 24"
-                  fill={isPinned ? 'currentColor' : 'none'}
+                  fill="none"
                   stroke="currentColor"
                   strokeWidth="2"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 >
-                  <line x1="12" y1="17" x2="12" y2="22"></line>
-                  <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path>
+                  <line x1="4" y1="21" x2="4" y2="14" />
+                  <line x1="4" y1="10" x2="4" y2="3" />
+                  <line x1="12" y1="21" x2="12" y2="12" />
+                  <line x1="12" y1="8" x2="12" y2="3" />
+                  <line x1="20" y1="21" x2="20" y2="16" />
+                  <line x1="20" y1="12" x2="20" y2="3" />
+                  <line x1="1" y1="14" x2="7" y2="14" />
+                  <line x1="9" y1="8" x2="15" y2="8" />
+                  <line x1="17" y1="16" x2="23" y2="16" />
                 </svg>
               </lg-button>
             </>
@@ -618,8 +666,9 @@ export function SilaZvukaHero() {
             /* Pill button: "Настроить" */
             <lg-button
               key="tune-flow"
-              className={`stream-stage__lg-pill ${showTuner ? 'stream-stage__lg-pill--active' : ''}`}
+              className={`stream-stage__lg-pill stream-stage__lg-neutral ${showTuner ? 'stream-stage__lg-pill--active' : ''}`}
               onClick={() => setShowTuner(!showTuner)}
+              backdrop="none"
               refraction="48"
               bezel="0.9"
               curvature="3.5"
@@ -631,150 +680,26 @@ export function SilaZvukaHero() {
             </lg-button>
           )}
 
-          {/* Circle button: "•••" */}
-          <div style={{ position: 'relative' }} ref={menuRef}>
-            <lg-button
-              key={`more-${waveType}-${waveMood?.activeRgb ?? ''}-${monetTheme?.glowRgb ?? ''}`}
-              className="stream-stage__lg-circle"
-              onClick={() => setShowMenu(!showMenu)}
-              title="Дополнительно"
-              refraction="48"
-              bezel="0.9"
-              curvature="3.5"
-              chroma="0.18"
-              blur="0"
-              specular="0.2"
-            >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                <circle cx="5" cy="12" r="2" />
-                <circle cx="12" cy="12" r="2" />
-                <circle cx="19" cy="12" r="2" />
-              </svg>
-            </lg-button>
-
-            {/* Dropdown Menu */}
-            {showMenu && (
-              <lg-panel
-                key={`${isCurrentlyInWave}-${waveType}-${waveMood?.activeRgb ?? ''}-${monetTheme?.glowRgb ?? ''}`}
-                className="stream-stage__lg-menu"
-                radius="18"
-                refraction="24"
-                bezel="0.35"
-                curvature="4"
-                chroma="0.1"
-                blur="2"
-                specular="0.4"
-              >
-                <button
-                  className="btn btn--ghost"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px',
-                    justifyContent: 'flex-start',
-                    fontSize: '13px',
-                    padding: '8px 12px',
-                    width: '100%',
-                    color: 'var(--text-primary)',
-                  }}
-                  onClick={() => {
-                    setShowMenu(false);
-                    setShowTuner(true);
-                  }}
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, opacity: 0.85 }}>
-                    <line x1="4" y1="21" x2="4" y2="14" />
-                    <line x1="4" y1="10" x2="4" y2="3" />
-                    <line x1="12" y1="21" x2="12" y2="12" />
-                    <line x1="12" y1="8" x2="12" y2="3" />
-                    <line x1="20" y1="21" x2="20" y2="16" />
-                    <line x1="20" y1="12" x2="20" y2="3" />
-                    <line x1="1" y1="14" x2="7" y2="14" />
-                    <line x1="9" y1="8" x2="15" y2="8" />
-                    <line x1="17" y1="16" x2="23" y2="16" />
-                  </svg>
-                  <span>Настроить волну</span>
-                </button>
-                {isCurrentlyInWave && (
-                  <button
-                    className="btn btn--ghost"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '10px',
-                      justifyContent: 'flex-start',
-                      fontSize: '13px',
-                      padding: '8px 12px',
-                      width: '100%',
-                      color: 'var(--text-primary)',
-                    }}
-                    onClick={() => {
-                      setShowMenu(false);
-                      nextTrack(true);
-                    }}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0, opacity: 0.85 }}>
-                      <path d="M4 3L10 8L4 13" fill="currentColor" />
-                      <path d="M12 3V13" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                    </svg>
-                    <span>Следующий трек</span>
-                  </button>
-                )}
-                <button
-                  className="btn btn--ghost"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px',
-                    justifyContent: 'flex-start',
-                    fontSize: '13px',
-                    padding: '8px 12px',
-                    width: '100%',
-                    color: 'var(--text-primary)',
-                  }}
-                  disabled={loading}
-                  onClick={() => {
-                    setShowMenu(false);
-                    handleStartWave(undefined, true);
-                  }}
-                >
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, opacity: 0.85 }}>
-                    <polyline points="23 4 23 10 17 10" />
-                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-                  </svg>
-                  <span>Перезапустить поток</span>
-                </button>
-                {(waveType === 'artist' || waveType === 'track') && (
-                  <button
-                    className="btn btn--ghost"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '10px',
-                      justifyContent: 'flex-start',
-                      fontSize: '13px',
-                      padding: '8px 12px',
-                      width: '100%',
-                      color: 'var(--text-primary)',
-                    }}
-                    onClick={() => {
-                      setShowMenu(false);
-                      handleResetWave();
-                    }}
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, opacity: 0.85 }}>
-                      <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3z" />
-                      <path d="M20 3v4" />
-                      <path d="M22 5h-4" />
-                      <path d="M4 17v2" />
-                      <path d="M5 18H3" />
-                    </svg>
-                    <span>Обычный персональный поток</span>
-                  </button>
-                )}
-              </lg-panel>
-            )}
-          </div>
+          {/* Circle button: Restart wave */}
+          <lg-button
+            key="restart-wave"
+            className="stream-stage__lg-circle stream-stage__lg-neutral"
+            disabled={loading}
+            onClick={() => handleStartWave(undefined, true)}
+            title="Перезапустить волну"
+            backdrop="none"
+            refraction="48"
+            bezel="0.9"
+            curvature="3.5"
+            chroma="0.18"
+            blur="0"
+            specular="0.2"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="23 4 23 10 17 10" />
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+            </svg>
+          </lg-button>
         </div>
       </div>
 
@@ -843,11 +768,11 @@ export function SilaZvukaHero() {
         initialState={
           waveMood
             ? {
-                pad: waveMood.pad,
-                discovery: waveMood.discovery,
-                popularity: waveMood.popularity,
-                language: waveMood.language,
-              }
+              pad: waveMood.pad,
+              discovery: waveMood.discovery,
+              popularity: waveMood.popularity,
+              language: waveMood.language,
+            }
             : null
         }
       />

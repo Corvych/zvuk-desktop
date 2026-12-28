@@ -1,11 +1,13 @@
 mod api_client;
 mod audio_engine;
 mod audio_session;
+mod background;
 mod commands;
 mod discord_rpc;
 mod error;
 mod models;
 mod sbercast;
+mod smtc;
 mod state;
 mod token_manager;
 #[cfg(windows)]
@@ -79,10 +81,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             log::info!("Single instance triggered with args: {:?}", argv);
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+            if !background::has_background_arg(&argv) {
+                background::reveal_main_window(app);
             }
             #[cfg(windows)]
             if let Some(action) = taskbar::parse_taskbar_action_from_args(&argv) {
@@ -108,10 +108,67 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_denylist(&["mini", "sberid-login"])
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        .difference(tauri_plugin_window_state::StateFlags::VISIBLE),
+                )
+                .build(),
+        )
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if !background::FORCE_QUIT.load(Ordering::SeqCst)
+                        && commands::settings::get_background_service_enabled()
+                    {
+                        api.prevent_close();
+                        background::hide_main_to_background(window.app_handle());
+                        return;
+                    }
+                    if let Some(mini) = window.app_handle().get_webview_window("mini") {
+                        if mini.is_visible().unwrap_or(false) {
+                            if let Ok(pos) = mini.outer_position() {
+                                commands::window::save_mini_position(window.app_handle(), pos);
+                            }
+                        }
+                        let _ = mini.close();
+                    }
+                }
+            } else if window.label() == "mini" {
+                match event {
+                    tauri::WindowEvent::Focused(false) | tauri::WindowEvent::CloseRequested { .. } => {
+                        if window.is_visible().unwrap_or(false) {
+                            if let Ok(pos) = window.outer_position() {
+                                commands::window::save_mini_position(window.app_handle(), pos);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
         .manage(AppState::new())
         .setup(|app| {
+            let start_in_background = !cfg!(debug_assertions)
+                && background::has_background_arg(std::env::args())
+                && commands::settings::get_background_service_enabled();
+
+            if start_in_background {
+                background::IS_BACKGROUND_MODE.store(true, Ordering::SeqCst);
+            }
+
             if let Some(window) = app.get_webview_window("main") {
+                if start_in_background {
+                    let _ = window.set_skip_taskbar(true);
+                    let _ = window.hide();
+                } else {
+                    let _ = window.set_skip_taskbar(false);
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
                 #[cfg(not(windows))]
                 if let Some(icon) = app.default_window_icon() {
                     let _ = window.set_icon(icon.clone());
@@ -119,6 +176,9 @@ pub fn run() {
                 #[cfg(windows)]
                 {
                     taskbar::init_taskbar(&window, app.handle().clone());
+                    app.state::<state::AppState>()
+                        .smtc
+                        .init(&window, app.handle().clone());
 
                     use std::os::windows::process::CommandExt;
                     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -177,6 +237,18 @@ pub fn run() {
                 }
             }
             commands::auth::start_global_auth_listener(app.handle().clone());
+            if commands::settings::get_mini_player_enabled() {
+                let saved_shortcut = commands::settings::get_saved_mini_shortcut();
+                if let Err(e) = commands::window::register_mini_shortcut(app.handle(), &saved_shortcut) {
+                    log::warn!("Failed to register mini player shortcut ({}): {}", saved_shortcut, e);
+                }
+            }
+            if commands::settings::get_background_service_enabled() {
+                background::sync_autostart_on_startup();
+                if let Err(e) = background::ensure_tray_icon(app.handle()) {
+                    log::warn!("Failed to initialize tray icon: {}", e);
+                }
+            }
             app.state::<AppState>().audio_engine.set_app_handle(app.handle().clone());
             app.manage(std::sync::Arc::new(sbercast::SberCastManager::new(app.handle().clone())));
             #[cfg(windows)]
@@ -194,6 +266,11 @@ pub fn run() {
             commands::window::window_start_dragging,
             commands::window::window_set_title,
             commands::window::update_taskbar_playback,
+            commands::window::toggle_mini_player,
+            commands::window::show_main_window,
+            commands::window::set_mini_player_enabled,
+            commands::window::set_mini_player_shortcut,
+            commands::window::set_mini_player_style,
             // Auth & Sber ID
             commands::auth::login_with_token,
             commands::auth::open_sber_id_login,
@@ -210,6 +287,7 @@ pub fn run() {
             commands::tracks::get_album,
             commands::tracks::get_artist,
             commands::tracks::get_artist_releases,
+            commands::tracks::get_artist_popular_tracks,
             commands::tracks::get_stream_url,
             commands::tracks::get_lyrics,
             commands::tracks::fetch_audio_key,
@@ -227,6 +305,7 @@ pub fn run() {
             commands::playlists::add_items_to_playlist,
             commands::playlists::update_playlist,
             commands::playlists::get_editorial_playlists,
+            commands::playlists::get_editorial_collections,
             commands::playlists::create_playlist,
             commands::playlists::delete_playlist,
             commands::playlists::add_track_to_playlist,
@@ -255,12 +334,17 @@ pub fn run() {
             commands::recommendations::get_track_radio,
             commands::recommendations::get_flow,
             commands::recommendations::tune_flow,
+            commands::recommendations::get_companion,
             commands::recommendations::get_music_recommendations,
             commands::recommendations::get_listening_history,
             commands::recommendations::get_listening_recent,
             // Settings
             commands::settings::get_cache_limit_mb,
             commands::settings::set_cache_limit_mb,
+            // Background Service & Autostart
+            background::get_background_service_settings,
+            background::set_background_service_enabled,
+            background::is_background_mode,
             // Discord RPC
             commands::discord::get_discord_settings,
             commands::discord::set_discord_settings,
@@ -270,6 +354,8 @@ pub fn run() {
             commands::updater::download_and_install_update,
             // Native Audio Engine (Experimental + DSEE HX)
             commands::audio::native_audio_play,
+            commands::audio::native_audio_preload,
+            commands::audio::native_audio_fade_out,
             commands::audio::native_audio_pause,
             commands::audio::native_audio_resume,
             commands::audio::native_audio_stop,
@@ -277,6 +363,10 @@ pub fn run() {
             commands::audio::native_audio_set_volume,
             commands::audio::native_audio_set_dsee,
             commands::audio::native_audio_get_dsee,
+            commands::audio::smtc_set_enabled,
+            commands::audio::smtc_set_metadata,
+            commands::audio::smtc_set_playback_state,
+            commands::audio::smtc_set_timeline,
             // SberCast
             commands::sbercast::sbercast_discover_devices,
             commands::sbercast::sbercast_add_manual_device,

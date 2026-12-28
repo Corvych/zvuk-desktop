@@ -40,6 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const ID_PREV: u32 = 100;
 const ID_PLAY_PAUSE: u32 = 101;
 const ID_NEXT: u32 = 102;
+const ID_LIKE: u32 = 103;
 
 const SUBCLASS_ID: usize = 4242;
 
@@ -105,6 +106,8 @@ struct Icons {
     play: HICON,
     pause: HICON,
     next: HICON,
+    like_outline: HICON,
+    like_filled: HICON,
 }
 unsafe impl Send for Icons {}
 unsafe impl Sync for Icons {}
@@ -116,7 +119,8 @@ static TASKBAR_LIST: Mutex<Option<SendPtr<ITaskbarList3>>> = Mutex::new(None);
 static TASKBAR_ICONS: Mutex<Option<Icons>> = Mutex::new(None);
 static BUTTONS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_BUTTON_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
-static LAST_STATE: Mutex<(bool, bool, bool)> = Mutex::new((false, false, false));
+static LAST_STATE: Mutex<(bool, bool, bool, bool, bool)> =
+    Mutex::new((false, false, false, false, false));
 static LAST_JUMP_LIST_LIGHT_THEME: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn taskbar_subclass_proc(
@@ -132,8 +136,8 @@ unsafe extern "system" fn taskbar_subclass_proc(
         BUTTONS_INITIALIZED.store(false, Ordering::SeqCst);
         let taskbar_opt = *TASKBAR_LIST.lock().unwrap();
         if let Some(t) = taskbar_opt {
-            let (is_playing, can_prev, can_next) = *LAST_STATE.lock().unwrap();
-            update_buttons_internal(hwnd, t.0, is_playing, can_prev, can_next);
+            let (is_playing, can_prev, can_next, is_liked, can_like) = *LAST_STATE.lock().unwrap();
+            update_buttons_internal(hwnd, t.0, is_playing, can_prev, can_next, is_liked, can_like);
         }
         return 0;
     }
@@ -162,6 +166,10 @@ unsafe extern "system" fn taskbar_subclass_proc(
                     }
                     ID_NEXT => {
                         let _ = app.emit("taskbar-next", ());
+                        return 0;
+                    }
+                    ID_LIKE => {
+                        let _ = app.emit("taskbar-like", ());
                         return 0;
                     }
                     _ => {}
@@ -324,11 +332,42 @@ fn create_icons() -> Option<Icons> {
         false
     })?;
 
+    // Exact 2D heart SDF (Inigo Quilez) in pixel units for 24x24 icon
+    let heart_dist_px = |x: f64, y: f64| -> f64 {
+        let scale = 14.0;
+        let px = (x - 12.0).abs() / scale;
+        let py = (19.75 - y) / scale;
+
+        let d = if py + px > 1.0 {
+            let dx = px - 0.25;
+            let dy = py - 0.75;
+            dx.hypot(dy) - std::f64::consts::SQRT_2 / 4.0
+        } else {
+            let d1_x = px;
+            let d1_y = py - 1.0;
+            let m = 0.5 * (px + py).max(0.0);
+            let d2_x = px - m;
+            let d2_y = py - m;
+            let dist = (d1_x * d1_x + d1_y * d1_y).min(d2_x * d2_x + d2_y * d2_y).sqrt();
+            if px < py { -dist } else { dist }
+        };
+        d * scale
+    };
+
+    let like_outline = create_bgra_icon(|x, y| {
+        let d = heart_dist_px(x, y);
+        (-1.8..=0.0).contains(&d)
+    })?;
+
+    let like_filled = create_bgra_icon(|x, y| heart_dist_px(x, y) <= 0.0)?;
+
     Some(Icons {
         prev,
         play,
         pause,
         next,
+        like_outline,
+        like_filled,
     })
 }
 
@@ -405,7 +444,7 @@ pub fn init_taskbar(window: &WebviewWindow, app_handle: AppHandle) {
         }
 
         // Add initial buttons (disabled / stopped state)
-        update_buttons_internal(hwnd, taskbar, false, false, false);
+        update_buttons_internal(hwnd, taskbar, false, false, false, false, false);
     }
 
     init_jump_list_async();
@@ -725,8 +764,10 @@ fn update_buttons_internal(
     is_playing: bool,
     can_prev: bool,
     can_next: bool,
+    is_liked: bool,
+    can_like: bool,
 ) {
-    *LAST_STATE.lock().unwrap() = (is_playing, can_prev, can_next);
+    *LAST_STATE.lock().unwrap() = (is_playing, can_prev, can_next, is_liked, can_like);
 
     let icons_guard = TASKBAR_ICONS.lock().unwrap();
     let icons = match icons_guard.as_ref() {
@@ -743,6 +784,16 @@ fn update_buttons_internal(
         encode_wide("Пауза")
     } else {
         encode_wide("Воспроизведение")
+    };
+    let like_icon = if is_liked {
+        icons.like_filled
+    } else {
+        icons.like_outline
+    };
+    let like_tip = if is_liked {
+        encode_wide("Удалить из любимых")
+    } else {
+        encode_wide("Добавить в любимое")
     };
 
     let buttons = [
@@ -770,6 +821,14 @@ fn update_buttons_internal(
             szTip: encode_wide("Следующий трек"),
             dwFlags: if can_next { THBF_ENABLED } else { THBF_DISABLED },
         },
+        THUMBBUTTON {
+            dwMask: THB_FLAGS | THB_ICON | THB_TOOLTIP,
+            iId: ID_LIKE,
+            iBitmap: 0,
+            hIcon: like_icon,
+            szTip: like_tip,
+            dwFlags: if can_like { THBF_ENABLED } else { THBF_DISABLED },
+        },
     ];
 
     unsafe {
@@ -791,7 +850,13 @@ fn update_buttons_internal(
     }
 }
 
-pub fn update_taskbar_playback(is_playing: bool, can_prev: bool, can_next: bool) {
+pub fn update_taskbar_playback(
+    is_playing: bool,
+    can_prev: bool,
+    can_next: bool,
+    is_liked: bool,
+    can_like: bool,
+) {
     let hwnd_guard = GLOBAL_HWND.lock().unwrap();
     let hwnd = match *hwnd_guard {
         Some(h) => h.0 as HWND,
@@ -804,7 +869,7 @@ pub fn update_taskbar_playback(is_playing: bool, can_prev: bool, can_next: bool)
         None => return,
     };
 
-    update_buttons_internal(hwnd, taskbar, is_playing, can_prev, can_next);
+    update_buttons_internal(hwnd, taskbar, is_playing, can_prev, can_next, is_liked, can_like);
 }
 
 #[cfg(test)]

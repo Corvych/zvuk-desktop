@@ -1,7 +1,8 @@
-import type { LyricLine } from './lyricsParser';
+import { parseLyrics, type LyricLine } from './lyricsParser';
 
 function escapeXml(text: string): string {
   return text
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -23,10 +24,12 @@ export function lyricLinesToTTML(
   isSynced: boolean,
   durationSeconds?: number
 ): string {
-  const vocalLines = lines.filter((line) => !line.isInstrumental);
+  const vocalLines = lines.filter((line) => !line.isInstrumental && line.text.trim().length > 0);
   if (vocalLines.length === 0) return '';
 
-  if (!isSynced) {
+  const hasAnyTiming = vocalLines.some((line) => line.time !== undefined);
+
+  if (!isSynced || !hasAnyTiming) {
     const paragraphs = vocalLines
       .map((line) => `      <p>${escapeXml(line.text || '')}</p>`)
       .join('\n');
@@ -63,20 +66,24 @@ export function lyricLinesToTTML(
       lineEnd = lineStart;
     }
 
-    if (line.hasEnhancedTimings && line.words.length > 0) {
-      const firstWordStart = Math.max(0, line.words[0].time);
+    const validWords = line.hasEnhancedTimings
+      ? line.words.filter((w) => w.text.length > 0)
+      : [];
+
+    if (validWords.length > 0) {
+      const firstWordStart = Math.max(0, validWords[0].time);
       const lastWordEnd = Math.max(
         firstWordStart,
-        line.words[line.words.length - 1].endTime
+        validWords[validWords.length - 1].endTime
       );
       const pBegin = Math.min(lineStart, firstWordStart);
       const pEnd = Math.max(lineEnd, lastWordEnd);
 
-      const spans = line.words
+      const spans = validWords
         .map((word, wIdx) => {
           const wBegin = Math.max(0, word.time);
           const wEnd = Math.max(wBegin, word.endTime);
-          const isLast = wIdx === line.words.length - 1;
+          const isLast = wIdx === validWords.length - 1;
           const trailingSpace = !isLast && word.hasSpaceAfter !== false ? ' ' : '';
           return `<span begin="${formatTtmlSeconds(wBegin)}" end="${formatTtmlSeconds(
             wEnd
@@ -107,4 +114,24 @@ export function lyricLinesToTTML(
     '  </body>',
     '</tt>',
   ].join('\n');
+}
+
+/**
+ * Converts raw lyrics of any supported format (TTML, YRC, Enhanced LRC, LRC, plain text)
+ * into a TTML string ready to be passed to `<am-lyrics ttml={...}>`.
+ */
+export function convertLyricsToTTML(
+  rawLyrics: string | undefined | null,
+  isSynced: boolean,
+  format?: 'lrc' | 'yrc' | 'ttml',
+  durationSeconds?: number
+): string | undefined {
+  if (!rawLyrics || !rawLyrics.trim()) return undefined;
+  if (format === 'ttml' || rawLyrics.includes('<tt')) {
+    return rawLyrics;
+  }
+  const parsed = parseLyrics(rawLyrics, isSynced);
+  if (parsed.length === 0) return undefined;
+  const ttml = lyricLinesToTTML(parsed, isSynced, durationSeconds);
+  return ttml || undefined;
 }

@@ -5,7 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useNativeAudioSettingsStore } from '../settings/nativeAudioSettingsStore';
 import { usePlayerStore } from './playerStore';
 import { useShallow } from 'zustand/react/shallow';
-import { getStreamUrl, getTrack, type Track } from '../../api';
+import { getStreamUrl, getTrack, type StreamInfo, type Track } from '../../api';
 import { useSberCastStore, savePreCastVolume, restorePreCastVolume } from '../sbercast/sbercastStore';
 import {
   sbercastPlayTrack,
@@ -75,11 +75,22 @@ export function useAudioPlayer() {
   const initialRestorePendingRef = useRef<boolean>(true);
   const crossfadeTriggeredForRef = useRef<string | number | null>(null);
   const pendingCrossfadeRef = useRef<PendingCrossfade | null>(null);
+  const nativeCrossfadeRef = useRef<{ secs: number; triggeredAt: number } | null>(null);
   const fadeRafRef = useRef<number | null>(null);
   const lastCastTrackIdRef = useRef<string | null>(null);
   const loadingTimerRef = useRef<number | null>(null);
   const isLoadingStreamRef = useRef<boolean>(false);
   const nativeAwaitingInvokeRef = useRef<boolean>(false);
+  const nativeSeekGuardRef = useRef<{ target: number; until: number } | null>(null);
+  const preloadedNextRef = useRef<{
+    trackId: string | number;
+    quality: string;
+    streamInfo: StreamInfo;
+  } | null>(null);
+  const preloadingNextRef = useRef<{
+    trackId: string | number;
+    quality: string;
+  } | null>(null);
 
   const isSberCastConnected = useSberCastStore((state) => state.isConnected);
   const prevSberCastConnectedRef = useRef(isSberCastConnected);
@@ -180,6 +191,7 @@ export function useAudioPlayer() {
   );
 
   const cancelCrossfade = useCallback(() => {
+    nativeCrossfadeRef.current = null;
     if (fadeRafRef.current !== null) {
       cancelAnimationFrame(fadeRafRef.current);
       fadeRafRef.current = null;
@@ -253,6 +265,12 @@ export function useAudioPlayer() {
         const state = usePlayerStore.getState();
         useNativeAudioSettingsStore.getState().setLiveDseeInfo(null);
         useNativeAudioSettingsStore.getState().syncToBackend();
+        let crossfadeSecs: number | undefined;
+        if (nativeCrossfadeRef.current) {
+          const elapsedSecs = (performance.now() - nativeCrossfadeRef.current.triggeredAt) / 1000;
+          crossfadeSecs = Math.max(0.5, nativeCrossfadeRef.current.secs - elapsedSecs);
+          nativeCrossfadeRef.current = null;
+        }
         nativeAwaitingInvokeRef.current = true;
         invoke('native_audio_play', {
           url: streamUrl,
@@ -260,6 +278,7 @@ export function useAudioPlayer() {
           volume: state.volume,
           muted: state.isMuted,
           startPaused: !state.isPlaying,
+          crossfadeSecs,
         })
           .then(() => {
             nativeAwaitingInvokeRef.current = false;
@@ -587,13 +606,20 @@ export function useAudioPlayer() {
 
     if (useNativeAudioSettingsStore.getState().useNativeAudio) {
       if (activeTrackIdRef.current === currentTrack?.id) {
+        nativeCrossfadeRef.current = null;
+        nativeSeekGuardRef.current = { target: seekTarget, until: performance.now() + 500 };
         if (usePlayerStore.getState().isPlaying) {
           beginStreamLoading(false);
         }
         invoke('native_audio_seek', { seconds: seekTarget }).catch((err) => {
           console.warn('[NativeAudio] Seek error:', err);
+          nativeSeekGuardRef.current = null;
           endStreamLoading();
         });
+        const { crossfadeDuration, duration } = usePlayerStore.getState();
+        if (duration && seekTarget < duration - crossfadeDuration - 0.5) {
+          crossfadeTriggeredForRef.current = null;
+        }
         setProgress(seekTarget);
       }
       clearSeekTarget();
@@ -618,7 +644,11 @@ export function useAudioPlayer() {
     if (!audio || !currentTrack) return;
 
     let isSubscribed = true;
-    const isCrossfadeTransition = pendingCrossfadeRef.current?.incomingDeck === activeDeck;
+    const isNativeCrossfade =
+      useNativeAudioSettingsStore.getState().useNativeAudio &&
+      nativeCrossfadeRef.current !== null;
+    const isCrossfadeTransition =
+      pendingCrossfadeRef.current?.incomingDeck === activeDeck || isNativeCrossfade;
 
     // If changing to a different track manually (not via crossfade), stop old playback
     if (activeTrackIdRef.current !== currentTrack.id) {
@@ -664,7 +694,17 @@ export function useAudioPlayer() {
       }
       try {
         const preferredQuality = usePlayerStore.getState().quality;
-        const streamInfo = await getStreamUrl(currentTrack.id, preferredQuality);
+        const cachedPreload =
+          useNativeAudioSettingsStore.getState().useNativeAudio &&
+          preloadedNextRef.current?.trackId === currentTrack.id &&
+          preloadedNextRef.current?.quality === preferredQuality
+            ? preloadedNextRef.current.streamInfo
+            : null;
+        if (cachedPreload) {
+          preloadedNextRef.current = null;
+          preloadingNextRef.current = null;
+        }
+        const streamInfo = cachedPreload ?? (await getStreamUrl(currentTrack.id, preferredQuality));
         if (!isSubscribed || activeDeckRef.current !== targetDeck) return;
 
         setStreamInfo(streamInfo);
@@ -907,6 +947,8 @@ export function useAudioPlayer() {
     useNativeAudioSettingsStore.getState().syncToBackend();
     if (!useNativeAudio) {
       useNativeAudioSettingsStore.getState().setLiveDseeInfo(null);
+      preloadedNextRef.current = null;
+      preloadingNextRef.current = null;
       invoke('native_audio_stop').catch(() => {});
       return;
     }
@@ -952,7 +994,17 @@ export function useAudioPlayer() {
         endStreamLoading();
       }
       const p = event.payload;
-      setProgress(p.position);
+      const seekGuard = nativeSeekGuardRef.current;
+      if (seekGuard) {
+        if (performance.now() < seekGuard.until && Math.abs(p.position - seekGuard.target) > 1.0) {
+          // Ignore stale telemetry emitted before WorkerCmd::Seek takes effect
+        } else {
+          nativeSeekGuardRef.current = null;
+          setProgress(p.position);
+        }
+      } else {
+        setProgress(p.position);
+      }
       if (p.duration > 0 && Math.abs(p.duration - usePlayerStore.getState().duration) > 0.5) {
         setDuration(p.duration);
       }
@@ -964,12 +1016,108 @@ export function useAudioPlayer() {
         f76Active: p.f76Active,
         f80Active: p.f80Active,
       });
+
+      const state = usePlayerStore.getState();
+      const canAdvance =
+        state.repeat !== 'one' &&
+        (state.isWaveMode ||
+          (state.queueContext?.hasNext ?? false) ||
+          state.queueIndex < state.queue.length - 1 ||
+          state.repeat === 'all');
+
+      if (
+        state.crossfadeEnabled &&
+        state.crossfadeDuration > 0 &&
+        state.isPlaying &&
+        p.isPlaying &&
+        canAdvance &&
+        state.currentTrack &&
+        activeTrackIdRef.current === state.currentTrack.id &&
+        crossfadeTriggeredForRef.current !== state.currentTrack.id &&
+        p.duration > state.crossfadeDuration + 2
+      ) {
+        const remaining = p.duration - p.position;
+        const preloadLeadSecs = state.crossfadeDuration + 12;
+
+        if (!state.shuffle && remaining <= preloadLeadSecs && remaining > state.crossfadeDuration) {
+          let nextCandidate: Track | null = null;
+          if (state.queueIndex + 1 < state.queue.length) {
+            nextCandidate = state.queue[state.queueIndex + 1];
+          } else if (state.repeat === 'all' && state.queue.length > 0) {
+            nextCandidate = state.queue[0];
+          }
+
+          if (nextCandidate && nextCandidate.id !== state.currentTrack.id) {
+            const targetId = nextCandidate.id;
+            const targetQuality = state.quality;
+            const alreadyLoaded =
+              preloadedNextRef.current?.trackId === targetId &&
+              preloadedNextRef.current?.quality === targetQuality;
+            const alreadyLoading =
+              preloadingNextRef.current?.trackId === targetId &&
+              preloadingNextRef.current?.quality === targetQuality;
+
+            if (!alreadyLoaded && !alreadyLoading) {
+              preloadingNextRef.current = { trackId: targetId, quality: targetQuality };
+              getStreamUrl(targetId, targetQuality)
+                .then((streamInfo) => {
+                  if (
+                    preloadingNextRef.current?.trackId !== targetId ||
+                    preloadingNextRef.current?.quality !== targetQuality
+                  ) {
+                    return;
+                  }
+                  if (!useNativeAudioSettingsStore.getState().useNativeAudio) return;
+                  preloadedNextRef.current = {
+                    trackId: targetId,
+                    quality: targetQuality,
+                    streamInfo,
+                  };
+                  invoke('native_audio_preload', {
+                    url: streamInfo.url,
+                    quality: targetQuality,
+                  }).catch((err) => {
+                    console.warn('[NativeAudio] Preload invoke failed:', err);
+                  });
+                })
+                .catch((err) => {
+                  console.warn('[NativeAudio] Preload getStreamUrl failed:', err);
+                })
+                .finally(() => {
+                  if (
+                    preloadingNextRef.current?.trackId === targetId &&
+                    preloadingNextRef.current?.quality === targetQuality
+                  ) {
+                    preloadingNextRef.current = null;
+                  }
+                });
+            }
+          }
+        }
+
+        if (remaining <= state.crossfadeDuration && remaining > 0.15) {
+          crossfadeTriggeredForRef.current = state.currentTrack.id;
+          const fadeSecs = Math.min(state.crossfadeDuration, remaining);
+          nativeCrossfadeRef.current = {
+            secs: fadeSecs,
+            triggeredAt: performance.now(),
+          };
+          nextTrack(false);
+        }
+      }
     }).then((fn) => {
       unlistenState = fn;
     });
 
     listen('native-audio-ended', () => {
       if (!useNativeAudioSettingsStore.getState().useNativeAudio) return;
+      if (
+        loadingTrackIdRef.current !== null ||
+        nativeAwaitingInvokeRef.current ||
+        nativeCrossfadeRef.current !== null
+      ) {
+        return;
+      }
       resetNativeAudioLevels();
       const { repeat } = usePlayerStore.getState();
       if (repeat === 'one') {

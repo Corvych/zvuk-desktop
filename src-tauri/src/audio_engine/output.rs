@@ -2,7 +2,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -108,6 +108,10 @@ fn ensure_device_watcher() {
 #[cfg(not(windows))]
 fn ensure_device_watcher() {}
 
+pub const FADE_NONE: u8 = 0;
+pub const FADE_IN: u8 = 1;
+pub const FADE_OUT: u8 = 2;
+
 pub struct OutputShared {
     pub volume_bits: AtomicU32,
     pub muted: AtomicBool,
@@ -119,6 +123,13 @@ pub struct OutputShared {
     pub bass_bits: AtomicU32,
     pub mid_bits: AtomicU32,
     pub treble_bits: AtomicU32,
+    pub is_outgoing: AtomicBool,
+    pub fade_finished: AtomicBool,
+    pub fade_mode: AtomicU8,
+    pub fade_start_frame: AtomicU64,
+    pub fade_secs_bits: AtomicU32,
+    pub fade_start_gain_bits: AtomicU32,
+    pub last_fade_gain_bits: AtomicU32,
 }
 
 impl OutputShared {
@@ -134,7 +145,50 @@ impl OutputShared {
             bass_bits: AtomicU32::new(0.0f32.to_bits()),
             mid_bits: AtomicU32::new(0.0f32.to_bits()),
             treble_bits: AtomicU32::new(0.0f32.to_bits()),
+            is_outgoing: AtomicBool::new(false),
+            fade_finished: AtomicBool::new(false),
+            fade_mode: AtomicU8::new(FADE_NONE),
+            fade_start_frame: AtomicU64::new(0),
+            fade_secs_bits: AtomicU32::new(0.0f32.to_bits()),
+            fade_start_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            last_fade_gain_bits: AtomicU32::new(1.0f32.to_bits()),
         })
+    }
+
+    pub fn start_fade_in(&self, duration_secs: f64) {
+        let secs = (duration_secs as f32).max(0.05);
+        self.fade_finished.store(false, Ordering::Relaxed);
+        self.fade_start_frame.store(0, Ordering::Relaxed);
+        self.fade_secs_bits.store(secs.to_bits(), Ordering::Relaxed);
+        self.fade_start_gain_bits
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.last_fade_gain_bits
+            .store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.fade_mode.store(FADE_IN, Ordering::Release);
+    }
+
+    pub fn start_fade_out(&self, duration_secs: f64) {
+        let secs = (duration_secs as f32).max(0.05);
+        let cur_mode = self.fade_mode.load(Ordering::Acquire);
+        let start_gain = if cur_mode == FADE_NONE {
+            1.0f32
+        } else {
+            f32::from_bits(self.last_fade_gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+        };
+        let cur_frame = self.frames_played.load(Ordering::Relaxed);
+        self.fade_finished.store(false, Ordering::Relaxed);
+        self.fade_start_frame.store(cur_frame, Ordering::Relaxed);
+        self.fade_secs_bits.store(secs.to_bits(), Ordering::Relaxed);
+        self.fade_start_gain_bits
+            .store(start_gain.to_bits(), Ordering::Relaxed);
+        self.fade_mode.store(FADE_OUT, Ordering::Release);
+    }
+
+    pub fn cancel_fade(&self) {
+        self.fade_mode.store(FADE_NONE, Ordering::Release);
+        self.fade_finished.store(false, Ordering::Relaxed);
+        self.last_fade_gain_bits
+            .store(1.0f32.to_bits(), Ordering::Relaxed);
     }
 
     pub fn reset_levels(&self) {
@@ -361,6 +415,18 @@ fn fill_audio_callback(
         f32::from_bits(shared.volume_bits.load(Ordering::Relaxed))
     };
 
+    let fade_mode = shared.fade_mode.load(Ordering::Acquire);
+    let fade_start_frame = shared.fade_start_frame.load(Ordering::Relaxed);
+    let fade_secs = f32::from_bits(shared.fade_secs_bits.load(Ordering::Relaxed)).max(0.05);
+    let fade_total_frames = ((fade_secs as f64) * (analyzer.sample_rate as f64)).round().max(1.0);
+    let fade_start_gain = f32::from_bits(shared.fade_start_gain_bits.load(Ordering::Relaxed));
+    let base_frames_played = shared.frames_played.load(Ordering::Relaxed);
+    let mut last_fade_gain = if fade_mode == FADE_NONE {
+        1.0
+    } else {
+        f32::from_bits(shared.last_fade_gain_bits.load(Ordering::Relaxed))
+    };
+
     let frames = data.len() / out_channels;
     let mut frames_consumed = 0u64;
     let mut sum_bass_sq = 0.0f32;
@@ -375,24 +441,58 @@ fn fill_audio_callback(
             None
         };
 
-        let (l, r) = match (l_opt, r_opt) {
-            (Some(l), Some(r)) => {
-                frames_consumed += 1;
-                (l, r)
-            }
-            _ => (0.0, 0.0),
+        let (l, r, has_sample) = match (l_opt, r_opt) {
+            (Some(l), Some(r)) => (l, r, true),
+            _ => (0.0, 0.0, false),
         };
 
-        let mono = 0.5 * (l + r);
+        let fade_gain = if has_sample {
+            let cur_frame = base_frames_played + frames_consumed;
+            frames_consumed += 1;
+            let g = match fade_mode {
+                FADE_IN => {
+                    let elapsed = cur_frame.saturating_sub(fade_start_frame) as f64;
+                    let progress = (elapsed / fade_total_frames).clamp(0.0, 1.0) as f32;
+                    let gain = 0.5 * (1.0 - (std::f32::consts::PI * progress).cos());
+                    if progress >= 1.0 {
+                        let _ = shared.fade_mode.compare_exchange(
+                            FADE_IN,
+                            FADE_NONE,
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    gain
+                }
+                FADE_OUT => {
+                    let elapsed = cur_frame.saturating_sub(fade_start_frame) as f64;
+                    let progress = (elapsed / fade_total_frames).clamp(0.0, 1.0) as f32;
+                    let gain = fade_start_gain * 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
+                    if progress >= 1.0 {
+                        shared.fade_finished.store(true, Ordering::Release);
+                    }
+                    gain
+                }
+                _ => 1.0,
+            };
+            last_fade_gain = g;
+            g
+        } else {
+            0.0
+        };
+
+        let l_faded = l * fade_gain;
+        let r_faded = r * fade_gain;
+        let mono = 0.5 * (l_faded + r_faded);
         let (b, m, t) = analyzer.process_sample(mono);
         sum_bass_sq += b * b;
         sum_mid_sq += m * m;
         sum_treble_sq += t * t;
 
         let base = f * out_channels;
-        data[base] = l * vol;
+        data[base] = l_faded * vol;
         if out_channels > 1 {
-            data[base + 1] = r * vol;
+            data[base + 1] = r_faded * vol;
         }
         for ch in 2..out_channels {
             data[base + ch] = 0.0;
@@ -401,6 +501,9 @@ fn fill_audio_callback(
 
     if frames_consumed > 0 {
         shared.frames_played.fetch_add(frames_consumed, Ordering::Relaxed);
+        shared
+            .last_fade_gain_bits
+            .store(last_fade_gain.to_bits(), Ordering::Relaxed);
         let n = frames_consumed as f32;
         let raw_bass = ((sum_bass_sq / n).sqrt() * 2.2).min(1.0);
         let raw_mid = ((sum_mid_sq / n).sqrt() * 2.8).min(1.0);

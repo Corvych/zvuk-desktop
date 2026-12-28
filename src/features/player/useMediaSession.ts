@@ -2,11 +2,16 @@ import { useEffect } from 'react';
 import { usePlayerStore } from './playerStore';
 import { useShallow } from 'zustand/react/shallow';
 import { updateTaskbarPlayback, isTauri } from '../../api';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { useFavouritesStore } from '../favourites/favouritesStore';
+import { useAuthStore } from '../auth/authStore';
+import { useNativeAudioSettingsStore } from '../settings/nativeAudioSettingsStore';
+import { showToast } from '../../components/Toast';
 
 /**
  * Synchronises the current track with:
- *  1. The browser's Media Session API (SMTC / volume overlay)
+ *  1. The browser's Media Session API (when using WebView2 audio) OR native Windows SMTC (when using Native Audio)
  *  2. Windows Taskbar Thumbnail Toolbar (mini-player under taskbar preview)
  */
 export function useMediaSession() {
@@ -38,11 +43,17 @@ export function useMediaSession() {
 
   const canPrev = queueIndex > 0;
   const canNext = isWaveMode || hasNextContext || queueIndex < queueLength - 1;
+  const canLike = Boolean(currentTrack);
+  const isLiked = useFavouritesStore((s) =>
+    currentTrack ? s.likedTrackIds.has(Number(currentTrack.id)) : false
+  );
+  const useNativeAudio = useNativeAudioSettingsStore((s) => s.useNativeAudio);
+  const useNativeSmtc = isTauri() && useNativeAudio;
 
   // ── Windows Taskbar Thumbnail Toolbar sync ────────────────────────────────
   useEffect(() => {
-    updateTaskbarPlayback(isPlaying, canPrev, canNext);
-  }, [isPlaying, canPrev, canNext]);
+    updateTaskbarPlayback(isPlaying, canPrev, canNext, isLiked, canLike);
+  }, [isPlaying, canPrev, canNext, isLiked, canLike]);
 
   // ── Listen for Windows Taskbar Thumbnail Toolbar clicks ───────────────────
   useEffect(() => {
@@ -62,13 +73,23 @@ export function useMediaSession() {
         const u3 = await listen('taskbar-next', () => {
           usePlayerStore.getState().nextTrack();
         });
+        const u4 = await listen('taskbar-like', () => {
+          const track = usePlayerStore.getState().currentTrack;
+          if (!track) return;
+          if (!useAuthStore.getState().isAuthenticated) {
+            showToast('Войдите в аккаунт, чтобы оценить трек', 'info');
+            return;
+          }
+          void useFavouritesStore.getState().toggleLikeTrack(track.id);
+        });
 
         if (isCancelled) {
           u1();
           u2();
           u3();
+          u4();
         } else {
-          cleanups.push(u1, u2, u3);
+          cleanups.push(u1, u2, u3, u4);
         }
       } catch (err) {
         console.warn('[useMediaSession] Failed to setup taskbar listeners:', err);
@@ -84,8 +105,82 @@ export function useMediaSession() {
   }, []);
 
 
+  // ── Native Windows SMTC enable/disable & event listeners ─────────────────
+  useEffect(() => {
+    if (!isTauri()) return;
+    invoke('smtc_set_enabled', { enabled: useNativeSmtc }).catch(() => {});
+    if (useNativeSmtc && 'mediaSession' in navigator) {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = 'none';
+    }
+  }, [useNativeSmtc]);
+
+  useEffect(() => {
+    if (!useNativeSmtc) return;
+
+    let cleanups: (() => void)[] = [];
+    let isCancelled = false;
+
+    const setupSmtcListeners = async () => {
+      try {
+        const u1 = await listen('smtc-play', () => {
+          if (!usePlayerStore.getState().isPlaying) {
+            usePlayerStore.getState().togglePlay();
+          }
+        });
+        const u2 = await listen('smtc-pause', () => {
+          if (usePlayerStore.getState().isPlaying) {
+            usePlayerStore.getState().togglePlay();
+          }
+        });
+        const u3 = await listen('smtc-next', () => {
+          usePlayerStore.getState().nextTrack();
+        });
+        const u4 = await listen('smtc-previous', () => {
+          usePlayerStore.getState().previousTrack();
+        });
+        const u5 = await listen<number>('smtc-seek', (event) => {
+          if (typeof event.payload === 'number' && Number.isFinite(event.payload)) {
+            usePlayerStore.getState().seekTo(event.payload);
+          }
+        });
+
+        if (isCancelled) {
+          u1();
+          u2();
+          u3();
+          u4();
+          u5();
+        } else {
+          cleanups.push(u1, u2, u3, u4, u5);
+        }
+      } catch (err) {
+        console.warn('[useMediaSession] Failed to setup SMTC listeners:', err);
+      }
+    };
+
+    setupSmtcListeners();
+
+    return () => {
+      isCancelled = true;
+      cleanups.forEach((fn) => fn());
+    };
+  }, [useNativeSmtc]);
+
   // ── Metadata ──────────────────────────────────────────────────────────────
   useEffect(() => {
+    if (useNativeSmtc) {
+      invoke('smtc_set_metadata', {
+        title: currentTrack?.title ?? null,
+        artist: currentTrack?.artist ?? null,
+        album: currentTrack?.album ?? null,
+        coverUrl: currentTrack?.cover_url ?? null,
+        canPrev,
+        canNext,
+      }).catch(() => {});
+      return;
+    }
+
     if (!('mediaSession' in navigator)) return;
 
     if (!currentTrack) {
@@ -103,26 +198,44 @@ export function useMediaSession() {
           ]
         : [],
     });
-  }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, currentTrack?.cover_url]);
+  }, [
+    useNativeSmtc,
+    currentTrack?.id,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.album,
+    currentTrack?.cover_url,
+    canPrev,
+    canNext,
+  ]);
 
   // ── Playback state ────────────────────────────────────────────────────────
   useEffect(() => {
+    if (useNativeSmtc) {
+      invoke('smtc_set_playback_state', { isPlaying }).catch(() => {});
+      return;
+    }
     if (!('mediaSession' in navigator)) return;
     navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-  }, [isPlaying]);
+  }, [useNativeSmtc, isPlaying]);
 
   // ── Position state (seek bar in SMTC) ────────────────────────────────────
   useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
+    if (!useNativeSmtc && !('mediaSession' in navigator)) return;
 
     let lastSentAt = 0;
     const updatePosition = (pos: number, dur: number) => {
       if (!dur || dur <= 0) return;
+      const clamped = Math.min(pos, dur);
+      if (useNativeSmtc) {
+        invoke('smtc_set_timeline', { position: clamped, duration: dur }).catch(() => {});
+        return;
+      }
       try {
         navigator.mediaSession.setPositionState({
           duration: dur,
           playbackRate: 1,
-          position: Math.min(pos, dur),
+          position: clamped,
         });
       } catch {
         // setPositionState may throw if called before metadata is set
@@ -139,11 +252,11 @@ export function useMediaSession() {
       lastSentAt = now;
       updatePosition(state.progress, state.duration);
     });
-  }, []);
+  }, [useNativeSmtc]);
 
   // ── Action handlers ───────────────────────────────────────────────────────
   useEffect(() => {
-    if (!('mediaSession' in navigator)) return;
+    if (useNativeSmtc || !('mediaSession' in navigator)) return;
 
     const handlers: [MediaSessionAction, MediaSessionActionHandler | null][] = [
       ['play',          () => { if (!usePlayerStore.getState().isPlaying) togglePlay(); }],
@@ -184,5 +297,5 @@ export function useMediaSession() {
         }
       }
     };
-  }, [togglePlay, nextTrack, previousTrack, seekTo]);
+  }, [useNativeSmtc, togglePlay, nextTrack, previousTrack, seekTo]);
 }
