@@ -226,7 +226,7 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
     let lastColorRead = 0;
 
     const refreshColors = (now: number) => {
-      if (now - lastColorRead < 400) return;
+      if (now - lastColorRead < 50) return;
       lastColorRead = now;
       const style = document.documentElement.style;
       const rgb1Str = style.getPropertyValue('--wave-mood-rgb') || '112, 220, 85';
@@ -248,12 +248,8 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
         return;
       }
 
-      // Throttle: ~60 FPS when focused & playing (clean 60Hz vsync), ~30 FPS when paused, ~10 FPS when unfocused
-      const targetInterval = !document.hasFocus()
-        ? 100
-        : isPlayingRef.current
-          ? 15
-          : 32;
+      // Throttle: ~60 FPS when playing (clean 60Hz vsync), ~30 FPS when paused
+      const targetInterval = isPlayingRef.current ? 15 : 32;
       if (now - lastFrameTime < targetInterval) {
         animId = requestAnimationFrame(render);
         return;

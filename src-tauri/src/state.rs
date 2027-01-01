@@ -2,6 +2,7 @@ use crate::api_client::ZvukApiClient;
 use crate::audio_engine::NativeAudioEngine;
 use crate::discord_rpc::DiscordRpcManager;
 use crate::models::UserProfile;
+use crate::smtc::SmtcManager;
 use std::sync::Mutex;
 
 /// Application state managed by Tauri.
@@ -11,6 +12,7 @@ pub struct AppState {
     pub current_user: Mutex<Option<UserProfile>>,
     pub discord_rpc: DiscordRpcManager,
     pub audio_engine: NativeAudioEngine,
+    pub smtc: SmtcManager,
 }
 
 impl AppState {
@@ -21,6 +23,7 @@ impl AppState {
             current_user: Mutex::new(None),
             discord_rpc: DiscordRpcManager::new(initial_settings),
             audio_engine: NativeAudioEngine::new(),
+            smtc: SmtcManager::new(),
         }
     }
 }

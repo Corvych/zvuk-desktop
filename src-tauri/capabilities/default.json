@@ -4,7 +4,8 @@
   "description": "Capability for main window and login windows",
   "windows": [
     "main",
-    "sberid-login"
+    "sberid-login",
+    "mini"
   ],
   "remote": {
     "urls": [
@@ -25,10 +26,15 @@
     "core:window:allow-set-focus",
     "core:window:allow-start-dragging",
     "core:window:allow-set-title",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-is-visible",
+    "core:window:allow-set-always-on-top",
     "core:event:default",
     "opener:default",
     "deep-link:default",
     "notification:default",
-    "window-state:default"
+    "window-state:default",
+    "global-shortcut:default"
   ]
 }

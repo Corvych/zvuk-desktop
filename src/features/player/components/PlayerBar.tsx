@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo } from 'react';
+import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { usePlayerStore, type AudioQuality } from '../playerStore';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
@@ -62,6 +62,9 @@ export function PlayerBar() {
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
   const qualityMenuRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
+  const progressTrackRef = useRef<HTMLDivElement>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragTime, setDragTime] = useState<number | null>(null);
   const volumeControlRef = useVolumeWheel();
   const liveDseeInfo = useNativeAudioSettingsStore((s) => (s.useNativeAudio ? s.liveDseeInfo : null));
   const isDseeLoading = isPlaying && Boolean(liveDseeInfo?.dseeProcessing);
@@ -109,14 +112,52 @@ export function PlayerBar() {
   const isDisliked = useDislikesStore((s) => s.isDisliked(currentTrack?.id));
   const toggleDislikeTrack = useDislikesStore((s) => s.toggleDislikeTrack);
 
-  const progressPercent = duration > 0 ? (progress / duration) * 100 : 0;
+  const displayProgress = dragTime !== null ? dragTime : progress;
+  const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (displayProgress / duration) * 100)) : 0;
 
-  const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!duration) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const percent = Math.max(0, Math.min(1, x / rect.width));
-    seekTo(percent * duration);
+  const calculateTimeFromEvent = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const el = progressTrackRef.current;
+      if (!el || duration <= 0) return 0;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return 0;
+      const percent = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      return percent * duration;
+    },
+    [duration]
+  );
+
+  const handleProgressPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || duration <= 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsDragging(true);
+    setDragTime(calculateTimeFromEvent(e));
+  };
+
+  const handleProgressPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging) return;
+    setDragTime(calculateTimeFromEvent(e));
+  };
+
+  const handleProgressPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging) return;
+    const finalTime = calculateTimeFromEvent(e);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setIsDragging(false);
+    setDragTime(null);
+    seekTo(finalTime);
+  };
+
+  const handleProgressPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setIsDragging(false);
+    setDragTime(null);
   };
 
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -359,16 +400,22 @@ export function PlayerBar() {
 
         {/* Progress Bar */}
         <div className="progress-bar">
-          <span className="progress-bar__time">{formatTime(progress)}</span>
+          <span className="progress-bar__time">{formatTime(displayProgress)}</span>
           <div
+            ref={progressTrackRef}
             className={`progress-bar__track${
+              isDragging ? ' progress-bar__track--dragging' : ''
+            }${
               isDseeLoading
                 ? ' progress-bar__track--loading progress-bar__track--loading-dsee'
                 : isStreamLoading
                   ? ' progress-bar__track--loading'
                   : ''
             }`}
-            onClick={handleProgressClick}
+            onPointerDown={handleProgressPointerDown}
+            onPointerMove={handleProgressPointerMove}
+            onPointerUp={handleProgressPointerUp}
+            onPointerCancel={handleProgressPointerCancel}
           >
             <div className="progress-bar__fill" style={{ width: `${progressPercent}%` }} />
           </div>

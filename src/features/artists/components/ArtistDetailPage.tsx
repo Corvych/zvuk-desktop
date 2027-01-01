@@ -1,6 +1,16 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { useParams, useNavigate } from 'react-router-dom';
-import { getArtist, getArtistRadio, getArtistReleases, getCoverUrl, type ArtistDetail, type ArtistRelease } from '../../../api';
+import {
+  getArtist,
+  getArtistRadio,
+  getArtistReleases,
+  getArtistPopularTracks,
+  getCoverUrl,
+  type ArtistDetail,
+  type ArtistRelease,
+  type Track,
+} from '../../../api';
 
 import {
   beginPlayIntent,
@@ -20,6 +30,12 @@ import { HeartIcon } from '../../../components/HeartIcon';
 import { ShareIcon } from '../../../components/ShareIcon';
 import { CrystalIcon } from '../../../components/CrystalIcon';
 import { showToast } from '../../../components/Toast';
+import { useAppearanceSettingsStore } from '../../settings/appearanceSettingsStore';
+import {
+  fetchAppleArtistArt,
+  getCachedAppleArtistArt,
+  type AppleArtistArt,
+} from '../appleArtistArtService';
 
 function formatFollowersCount(count: number): string {
   if (count >= 1_000_000) {
@@ -51,13 +67,62 @@ export function ArtistDetailPage() {
   const [bioExpanded, setBioExpanded] = useState(false);
   const [hasBioOverflow, setHasBioOverflow] = useState(false);
   const [radioLoading, setRadioLoading] = useState(false);
-  const [showAllPopular, setShowAllPopular] = useState(false);
+  const [popularModalOpen, setPopularModalOpen] = useState(false);
+  const [popularTracksList, setPopularTracksList] = useState<Track[]>([]);
+  const [hasMorePopularTracks, setHasMorePopularTracks] = useState(false);
+  const [popularTracksCursor, setPopularTracksCursor] = useState<string | null>(null);
+  const [loadingMorePopular, setLoadingMorePopular] = useState(false);
+  const [popularModalHoveredIndex, setPopularModalHoveredIndex] = useState<number | null>(null);
+  const popularModalListRef = useRef<HTMLDivElement>(null);
+  const showAppleArtistLogos = useAppearanceSettingsStore((s) => s.showAppleArtistLogos);
+  const [appleArt, setAppleArt] = useState<AppleArtistArt | null>(() => {
+    const numericId = Number(id);
+    return showAppleArtistLogos && Number.isFinite(numericId)
+      ? getCachedAppleArtistArt(numericId) ?? null
+      : null;
+  });
+  const [logoLoaded, setLogoLoaded] = useState(false);
+  const [logoFailed, setLogoFailed] = useState(false);
 
   // Reset bio state when switching artists
   useEffect(() => {
     setBioExpanded(false);
     setHasBioOverflow(false);
   }, [id]);
+
+  // Reset and fetch Apple Music title logo when artist or setting changes
+  useEffect(() => {
+    setLogoLoaded(false);
+    setLogoFailed(false);
+    if (!showAppleArtistLogos || !artist) {
+      setAppleArt(null);
+      return;
+    }
+
+    const cached = getCachedAppleArtistArt(artist.id);
+    if (cached !== undefined) {
+      setAppleArt(cached);
+      return;
+    }
+
+    setAppleArt(null);
+    const localTitles = [
+      ...(artist.popularTracks?.map((t) => t.title) ?? []),
+      ...releases.map((r) => r.title),
+    ];
+    if (localTitles.length === 0) return;
+
+    let cancelled = false;
+    fetchAppleArtistArt(artist.id, artist.title, localTitles).then((art) => {
+      if (!cancelled) {
+        setAppleArt(art);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [showAppleArtistLogos, artist, releases]);
 
   // Accurately detect if the bio text actually exceeds the 4 clamped lines
   useEffect(() => {
@@ -134,13 +199,19 @@ export function ArtistDetailPage() {
       try {
         setLoading(true);
         setError(null);
-        setShowAllPopular(false);
+        setPopularModalOpen(false);
+        setPopularTracksList([]);
+        setHasMorePopularTracks(false);
+        setPopularTracksCursor(null);
         setReleases([]);
         setHasMoreReleases(false);
         setEndCursor(null);
         const data = await getArtist(Number(id));
         if (isMounted) {
           setArtist(data);
+          setPopularTracksList(data.popularTracks || []);
+          setHasMorePopularTracks(data.hasMorePopularTracks || false);
+          setPopularTracksCursor(data.popularTracksEndCursor || null);
           setReleases(data.releases || []);
           setHasMoreReleases(data.hasMoreReleases || false);
           setEndCursor(data.endCursor || null);
@@ -352,14 +423,158 @@ export function ArtistDetailPage() {
     );
   };
 
-  const popularTracks = artist?.popularTracks || [];
-  const displayedCount = showAllPopular ? popularTracks.length : Math.min(12, popularTracks.length);
+  const popularTracks = popularTracksList;
+  const displayedCount = Math.min(10, popularTracks.length);
   const midPoint = Math.ceil(displayedCount / 2);
   const leftTracks = popularTracks.slice(0, midPoint);
   const rightTracks = popularTracks.slice(midPoint, displayedCount);
 
+  const handleLoadMorePopularTracks = useCallback(async () => {
+    if (!artist || loadingMorePopular || !hasMorePopularTracks) return;
+    try {
+      setLoadingMorePopular(true);
+      const res = await getArtistPopularTracks(artist.id, popularTracksCursor, 25);
+      setPopularTracksList((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const next = res.tracks.filter((t) => !existingIds.has(t.id));
+        return [...prev, ...next];
+      });
+      setHasMorePopularTracks(res.hasMoreTracks);
+      setPopularTracksCursor(res.endCursor || null);
+
+      const { queueContext, isWaveMode: waveActive, appendToQueue } = usePlayerStore.getState();
+      if (!waveActive && queueContext?.type === 'artist' && Number(queueContext.id) === Number(artist.id)) {
+        appendToQueue(res.tracks, {
+          cursor: res.endCursor ?? null,
+          hasNext: res.hasMoreTracks,
+        });
+      }
+    } catch (err) {
+      console.error('[ArtistDetailPage] Failed to load more popular tracks:', err);
+      showToast('Не удалось загрузить ещё треки');
+    } finally {
+      setLoadingMorePopular(false);
+    }
+  }, [artist, loadingMorePopular, hasMorePopularTracks, popularTracksCursor]);
+
+  useEffect(() => {
+    if (!popularModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPopularModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [popularModalOpen]);
+
+  const handlePopularModalScroll = useCallback(() => {
+    const el = popularModalListRef.current;
+    if (!el || loadingMorePopular || !hasMorePopularTracks) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 220) {
+      handleLoadMorePopularTracks();
+    }
+  }, [loadingMorePopular, hasMorePopularTracks, handleLoadMorePopularTracks]);
+
+  useEffect(() => {
+    if (!popularModalOpen || loadingMorePopular || !hasMorePopularTracks) return;
+    const el = popularModalListRef.current;
+    if (el && el.scrollHeight <= el.clientHeight + 100) {
+      handleLoadMorePopularTracks();
+    }
+  }, [popularModalOpen, popularTracksList.length, loadingMorePopular, hasMorePopularTracks, handleLoadMorePopularTracks]);
+
+  const renderPopularTrackRow = (
+    track: Track,
+    globalIndex: number,
+    isHovered: boolean,
+    onHover: (idx: number | null) => void,
+    onClick: (idx: number) => void
+  ) => {
+    const isCurrent = currentTrack?.id === track.id;
+    const trackLiked = isLiked(track.id);
+
+    return (
+      <div
+        key={`${track.id}-${globalIndex}`}
+        className={`artist-track-row ${isCurrent ? 'artist-track-row--active' : ''}`}
+        onMouseEnter={() => onHover(globalIndex)}
+        onMouseLeave={() => onHover(null)}
+        onClick={() => onClick(globalIndex)}
+      >
+        <div className="artist-track-num">
+          {isCurrent && isPlaying ? (
+            <div className="equalizer-indicator">
+              <span />
+              <span />
+              <span />
+            </div>
+          ) : isHovered ? (
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M8 5V19L19 12L8 5Z" />
+            </svg>
+          ) : (
+            <span>{globalIndex + 1}</span>
+          )}
+        </div>
+
+        {track.cover_url && (
+          <img
+            src={track.cover_url}
+            alt={track.title}
+            className="artist-track-cover"
+          />
+        )}
+
+        <div className="artist-track-info">
+          <div className="artist-track-title">
+            <span className={`artist-track-title__text ${isCurrent ? 'text-accent' : ''}`}>
+              {track.title}
+            </span>
+            {track.is_explicit && (
+              <span className="track-badge-e" title="Explicit">E</span>
+            )}
+            {track.has_flac && (
+              <span className="track-badge-hifi" title="HiFi Audio (Lossless)"><CrystalIcon size={13} /></span>
+            )}
+          </div>
+          <div className="artist-track-artist">
+            <ArtistLinks
+              artists={track.artists}
+              artistId={track.artist_id}
+              artistName={track.artist}
+            />
+          </div>
+        </div>
+
+        <div className="artist-track-actions" onClick={(e) => e.stopPropagation()}>
+          <LikeButton
+            isLiked={trackLiked}
+            onToggle={() => toggleLikeTrack(track.id)}
+            size={15}
+          />
+        </div>
+
+        <div className="artist-track-duration">
+          {formatTime(track.duration)}
+        </div>
+      </div>
+    );
+  };
+
   const isCurrentArtistPlaying =
     isPlaying && popularTracks.some((t) => t.id === currentTrack?.id);
+
+  const getArtistQueueContext = () =>
+    artist
+      ? {
+          type: 'artist' as const,
+          id: artist.id,
+          offset: popularTracks.length,
+          hasNext: hasMorePopularTracks,
+          cursor: popularTracksCursor,
+        }
+      : null;
 
   const handlePlayPopular = () => {
     if (popularTracks.length === 0) return;
@@ -367,7 +582,7 @@ export function ArtistDetailPage() {
       togglePlay();
       return;
     }
-    setQueue(popularTracks, 0);
+    setQueue(popularTracks, 0, getArtistQueueContext());
   };
 
   const handleTrackClick = (index: number) => {
@@ -376,7 +591,7 @@ export function ArtistDetailPage() {
       togglePlay();
       return;
     }
-    setQueue(popularTracks, index);
+    setQueue(popularTracks, index, getArtistQueueContext());
   };
 
   const isCurrentArtistWaveActive =
@@ -438,7 +653,7 @@ export function ArtistDetailPage() {
 
   const handleShufflePlay = () => {
     if (popularTracks.length === 0) return;
-    setQueue(shuffleArrayFisherYates(popularTracks), 0);
+    setQueue(shuffleArrayFisherYates(popularTracks), 0, getArtistQueueContext());
   };
 
   const handlePlayRelease = async (e: React.MouseEvent, release: ArtistRelease) => {
@@ -596,7 +811,22 @@ export function ArtistDetailPage() {
         <div className="artist-hero__left">
           <div>
             <div className="artist-hero__badge">Артист</div>
-            <h1 className="artist-hero__title">{artist.title}</h1>
+            {(!showAppleArtistLogos || !appleArt?.logoUrl || !logoLoaded || logoFailed) && (
+              <h1 className="artist-hero__title">{artist.title}</h1>
+            )}
+            {showAppleArtistLogos && appleArt?.logoUrl && !logoFailed && (
+              <img
+                src={appleArt.logoUrl}
+                alt={artist.title}
+                className={`artist-hero__logo ${logoLoaded ? 'artist-hero__logo--loaded' : 'artist-hero__logo--preload'}`}
+                style={{ aspectRatio: String(appleArt.logoAspect) }}
+                onLoad={() => setLogoLoaded(true)}
+                onError={() => {
+                  setLogoFailed(true);
+                  setLogoLoaded(false);
+                }}
+              />
+            )}
 
             <div className="artist-hero__meta">
               {artist.genres.length > 0 &&
@@ -784,217 +1014,107 @@ export function ArtistDetailPage() {
       {popularTracks.length > 0 && (
         <section className="mb-xl">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-            <div className="artist-section-title" style={{ marginBottom: 0 }}>
+            <button
+              type="button"
+              className="artist-section-title artist-section-title--interactive"
+              style={{ marginBottom: 0 }}
+              onClick={() => setPopularModalOpen(true)}
+              title="Открыть все популярные треки"
+            >
               <span>Популярные треки</span>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M9 18L15 12L9 6" />
               </svg>
-            </div>
-            {popularTracks.length > 12 && (
-              <button
-                className="btn btn--ghost"
-                style={{ fontSize: '13px', color: 'var(--accent)', cursor: 'pointer' }}
-                onClick={() => setShowAllPopular((prev) => !prev)}
-              >
-                {showAllPopular ? 'Свернуть' : `Показать все (${popularTracks.length}) →`}
-              </button>
-            )}
+            </button>
           </div>
 
-          <div
-            className="artist-popular-columns"
-            style={{ marginBottom: popularTracks.length > 12 && !showAllPopular ? '16px' : undefined }}
-          >
-            {/* Column 1 (Left 6 tracks) */}
+          <div className="artist-popular-columns">
+            {/* Column 1 (Left 5 tracks) */}
             <div className="artist-popular-col">
-              {leftTracks.map((track, colIdx) => {
-                const globalIndex = colIdx;
-                const isCurrent = currentTrack?.id === track.id;
-                const isHovered = hoveredTrackIndex === globalIndex;
-                const trackLiked = isLiked(track.id);
-
-                return (
-                  <div
-                    key={`${track.id}-${globalIndex}`}
-                    className={`artist-track-row ${isCurrent ? 'artist-track-row--active' : ''}`}
-                    onMouseEnter={() => setHoveredTrackIndex(globalIndex)}
-                    onMouseLeave={() => setHoveredTrackIndex(null)}
-                    onClick={() => handleTrackClick(globalIndex)}
-                  >
-                    <div className="artist-track-num">
-                      {isCurrent && isPlaying ? (
-                        <div className="equalizer-indicator">
-                          <span />
-                          <span />
-                          <span />
-                        </div>
-                      ) : isHovered ? (
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                          <path d="M8 5V19L19 12L8 5Z" />
-                        </svg>
-                      ) : (
-                        <span>{globalIndex + 1}</span>
-                      )}
-                    </div>
-
-                    {track.cover_url && (
-                      <img
-                        src={track.cover_url}
-                        alt={track.title}
-                        className="artist-track-cover"
-                      />
-                    )}
-
-                    <div className="artist-track-info">
-                      <div className="artist-track-title">
-                        <span className={`artist-track-title__text ${isCurrent ? 'text-accent' : ''}`}>
-                          {track.title}
-                        </span>
-                        {track.is_explicit && (
-                          <span className="track-badge-e" title="Explicit">E</span>
-                        )}
-                        {track.has_flac && (
-                          <span className="track-badge-hifi" title="HiFi Audio (Lossless)"><CrystalIcon size={13} /></span>
-                        )}
-                      </div>
-                      <div className="artist-track-artist">
-                        <ArtistLinks
-                          artists={track.artists}
-                          artistId={track.artist_id}
-                          artistName={track.artist}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="artist-track-actions">
-                      <LikeButton
-                        isLiked={trackLiked}
-                        onToggle={() => toggleLikeTrack(track.id)}
-                        size={15}
-                      />
-                    </div>
-
-                    <div className="artist-track-duration">
-                      {formatTime(track.duration)}
-                    </div>
-                  </div>
-                );
-              })}
+              {leftTracks.map((track, colIdx) =>
+                renderPopularTrackRow(
+                  track,
+                  colIdx,
+                  hoveredTrackIndex === colIdx,
+                  setHoveredTrackIndex,
+                  handleTrackClick
+                )
+              )}
             </div>
 
-            {/* Column 2 (Right 6 tracks) */}
+            {/* Column 2 (Right 5 tracks) */}
             {rightTracks.length > 0 && (
               <div className="artist-popular-col">
                 {rightTracks.map((track, colIdx) => {
                   const globalIndex = leftTracks.length + colIdx;
-                  const isCurrent = currentTrack?.id === track.id;
-                  const isHovered = hoveredTrackIndex === globalIndex;
-                  const trackLiked = isLiked(track.id);
-
-                  return (
-                    <div
-                      key={`${track.id}-${globalIndex}`}
-                      className={`artist-track-row ${isCurrent ? 'artist-track-row--active' : ''}`}
-                      onMouseEnter={() => setHoveredTrackIndex(globalIndex)}
-                      onMouseLeave={() => setHoveredTrackIndex(null)}
-                      onClick={() => handleTrackClick(globalIndex)}
-                    >
-                      <div className="artist-track-num">
-                        {isCurrent && isPlaying ? (
-                          <div className="equalizer-indicator">
-                            <span />
-                            <span />
-                            <span />
-                          </div>
-                        ) : isHovered ? (
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M8 5V19L19 12L8 5Z" />
-                          </svg>
-                        ) : (
-                          <span>{globalIndex + 1}</span>
-                        )}
-                      </div>
-
-                      {track.cover_url && (
-                        <img
-                          src={track.cover_url}
-                          alt={track.title}
-                          className="artist-track-cover"
-                        />
-                      )}
-
-                      <div className="artist-track-info">
-                        <div className="artist-track-title">
-                          <span className={`artist-track-title__text ${isCurrent ? 'text-accent' : ''}`}>
-                            {track.title}
-                          </span>
-                          {track.is_explicit && (
-                            <span className="track-badge-e" title="Explicit">E</span>
-                          )}
-                          {track.has_flac && (
-                            <span className="track-badge-hifi" title="HiFi Audio (Lossless)"><CrystalIcon size={13} /></span>
-                          )}
-                        </div>
-                        <div className="artist-track-artist">
-                          <ArtistLinks
-                            artists={track.artists}
-                            artistId={track.artist_id}
-                            artistName={track.artist}
-                          />
-                        </div>
-                      </div>
-
-                      <div className="artist-track-actions">
-                        <LikeButton
-                          isLiked={trackLiked}
-                          onToggle={() => toggleLikeTrack(track.id)}
-                          size={15}
-                        />
-                      </div>
-
-                      <div className="artist-track-duration">
-                        {formatTime(track.duration)}
-                      </div>
-                    </div>
+                  return renderPopularTrackRow(
+                    track,
+                    globalIndex,
+                    hoveredTrackIndex === globalIndex,
+                    setHoveredTrackIndex,
+                    handleTrackClick
                   );
                 })}
               </div>
             )}
           </div>
-
-          {popularTracks.length > 12 && (
-            <div style={{ marginTop: '-8px', marginBottom: '32px' }}>
-              <button
-                className="btn btn--ghost"
-                style={{
-                  fontSize: '13px',
-                  fontWeight: 600,
-                  color: 'var(--text-secondary)',
-                  cursor: 'pointer',
-                  padding: '6px 16px',
-                  borderRadius: '20px',
-                  background: 'rgba(255, 255, 255, 0.05)',
-                  transition: 'all 0.2s ease',
-                  border: '1px solid rgba(255, 255, 255, 0.08)',
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.color = '#fff';
-                  e.currentTarget.style.background = 'rgba(255, 255, 255, 0.12)';
-                  e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.2)';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.color = 'var(--text-secondary)';
-                  e.currentTarget.style.background = 'rgba(255, 255, 255, 0.05)';
-                  e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.08)';
-                }}
-                onClick={() => setShowAllPopular((prev) => !prev)}
-              >
-                {showAllPopular ? 'Свернуть' : `Показать ещё (${popularTracks.length - 12})`}
-              </button>
-            </div>
-          )}
         </section>
       )}
+
+      {popularModalOpen &&
+        createPortal(
+          <div
+            className="artist-popular-modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setPopularModalOpen(false);
+            }}
+          >
+            <div className="artist-popular-modal" role="dialog" aria-modal="true" aria-label="Популярные треки">
+              <div className="artist-popular-modal__header">
+                <div className="artist-popular-modal__title-wrap">
+                  <h2 className="artist-popular-modal__title">Популярные треки</h2>
+                  <span className="artist-popular-modal__subtitle">
+                    {artist.title} · {popularTracks.length}{hasMorePopularTracks ? '+' : ''}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="artist-popular-modal__close"
+                  onClick={() => setPopularModalOpen(false)}
+                  aria-label="Закрыть"
+                >
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
+                </button>
+              </div>
+
+              <div
+                className="artist-popular-modal__list"
+                ref={popularModalListRef}
+                onScroll={handlePopularModalScroll}
+              >
+                {popularTracks.map((track, idx) =>
+                  renderPopularTrackRow(
+                    track,
+                    idx,
+                    popularModalHoveredIndex === idx,
+                    setPopularModalHoveredIndex,
+                    handleTrackClick
+                  )
+                )}
+
+                {loadingMorePopular && (
+                  <div className="artist-popular-modal__loading">
+                    Загрузка...
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
 
       {/* ─── Top Album (Shown on narrow window under Popular Tracks, before Discography) ─── */}
       {renderNarrowTopAlbumBanner()}

@@ -7,8 +7,7 @@ import { formatTime } from '../../../lib/formatters';
 import { CrystalIcon } from '../../../components/CrystalIcon';
 import { LikeButton } from '../../../components/LikeButton';
 import { DislikeButton } from '../../../components/DislikeButton';
-import { parseLyrics } from '../lyricsParser';
-import { lyricLinesToTTML } from '../ttmlConverter';
+import { convertLyricsToTTML } from '../ttmlConverter';
 import { AmLyricsView } from './AmLyricsView';
 import { useKaraokeSmoothTime } from '../useKaraokeSmoothTime';
 import {
@@ -146,13 +145,13 @@ export function RightSidePanel() {
 
   // Convert resolved lyrics to TTML for am-lyrics engine (BetterLyrics is already TTML)
   const lyricsTtml = useMemo(() => {
-    if (!lyricsInfo || !lyricsInfo.lyrics) return undefined;
-    if (lyricsInfo.format === 'ttml') {
-      return lyricsInfo.lyrics;
-    }
-    const parsed = parseLyrics(lyricsInfo.lyrics, lyricsInfo.is_synced);
-    if (parsed.length === 0) return undefined;
-    return lyricLinesToTTML(parsed, lyricsInfo.is_synced, currentTrack?.duration);
+    if (!lyricsInfo?.lyrics) return undefined;
+    return convertLyricsToTTML(
+      lyricsInfo.lyrics,
+      !!lyricsInfo.is_synced,
+      lyricsInfo.format,
+      currentTrack?.duration
+    );
   }, [lyricsInfo, currentTrack?.duration]);
 
   // Effective audio playback time with user-configured offset

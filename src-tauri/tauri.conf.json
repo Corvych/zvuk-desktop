@@ -19,8 +19,25 @@
         "height": 800,
         "minWidth": 900,
         "minHeight": 600,
+        "visible": false,
         "decorations": false,
         "transparent": false
+      },
+      {
+        "label": "mini",
+        "title": "Zvuk Mini Player",
+        "url": "/mini",
+        "width": 416,
+        "height": 148,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "shadow": false
       }
     ],
     "security": {

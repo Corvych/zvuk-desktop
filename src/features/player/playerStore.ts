@@ -9,11 +9,13 @@ import {
   getTracksByIds,
   getPlaylist,
   getAlbum,
+  getArtistPopularTracks,
   type Track,
   type StreamInfo,
   type Playlist,
   type PersonalWaveContentInput,
   type PersonalWaveOptions,
+  type CompanionColors,
 } from '../../api';
 import { showToast } from '../../components/Toast';
 import { useDislikesStore } from '../dislikes/dislikesStore';
@@ -35,6 +37,7 @@ export interface QueueContext {
   hasNext: boolean;
   total?: number;
   allTrackIds?: (string | number)[];
+  cursor?: string | null;
 }
 
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -116,6 +119,9 @@ interface PlayerState {
   trackRadioPlayedCount: number;
   waveOptions: PersonalWaveOptions | null;
   waveMood: WaveMoodInfo | null;
+  waveShortcutId: string | null;
+  waveShortcutTitle: string | null;
+  waveColors: CompanionColors | null;
 
   // Fullscreen player
   isFullscreenPlayerOpen: boolean;
@@ -128,10 +134,10 @@ interface PlayerState {
   // Actions
   setTrack: (track: Track, streamInfo?: StreamInfo) => void;
   setQueue: (tracks: Track[], startIndex?: number, context?: QueueContext | null) => void;
-  appendToQueue: (tracks: Track[]) => void;
+  appendToQueue: (tracks: Track[], cursorUpdate?: { cursor?: string | null; hasNext?: boolean }) => void;
   loadMoreQueueTracks: () => Promise<boolean>;
   playQueueTrack: (index: number) => void;
-  startWave: (initialTracks: Track[], options?: PersonalWaveOptions | null) => void;
+  startWave: (initialTracks: Track[], options?: PersonalWaveOptions | null, shortcutId?: string | null, colors?: CompanionColors | null, shortcutTitle?: string | null) => void;
   startArtistWave: (artist: WaveArtist, initialTracks: Track[]) => void;
   startTrackWave: (track: WaveTrack, initialTracks: Track[]) => void;
   startTrackRadio: (track: Track) => Promise<void>;
@@ -271,6 +277,9 @@ export const usePlayerStore = create<PlayerState>()(
       trackRadioPlayedCount: 0,
       waveOptions: null,
       waveMood: null,
+      waveShortcutId: null,
+      waveShortcutTitle: null,
+      waveColors: null,
       isFullscreenPlayerOpen: false,
       fullscreenTab: 'track',
       queueContext: null,
@@ -303,6 +312,9 @@ export const usePlayerStore = create<PlayerState>()(
           waveType: 'personal',
           waveArtist: null,
           waveTrack: null,
+          waveShortcutId: null,
+          waveShortcutTitle: null,
+          waveColors: null,
           artistRadioPlayedCount: 0,
           trackRadioPlayedCount: 0,
           queueContext: null,
@@ -330,6 +342,9 @@ export const usePlayerStore = create<PlayerState>()(
           waveType: 'personal',
           waveArtist: null,
           waveTrack: null,
+          waveShortcutId: null,
+          waveShortcutTitle: null,
+          waveColors: null,
           artistRadioPlayedCount: 0,
           trackRadioPlayedCount: 0,
           queueContext: context ?? null,
@@ -345,12 +360,12 @@ export const usePlayerStore = create<PlayerState>()(
         }
       },
 
-      appendToQueue: (tracks) =>
+      appendToQueue: (tracks, cursorUpdate) =>
         set((state) => {
           if (!tracks || tracks.length === 0) return state;
           const existingIds = new Set(state.queue.map((t) => String(t.id)));
           const newTracks = tracks.filter((t) => !existingIds.has(String(t.id)));
-          if (newTracks.length === 0) return state;
+          if (newTracks.length === 0 && !cursorUpdate) return state;
           const nextQueue = [...state.queue, ...newTracks];
           return {
             queue: nextQueue,
@@ -358,11 +373,15 @@ export const usePlayerStore = create<PlayerState>()(
               ? {
                   ...state.queueContext,
                   offset: Math.max(state.queueContext.offset, nextQueue.length),
-                  hasNext: state.queueContext.total
-                    ? nextQueue.length < state.queueContext.total
-                    : state.queueContext.allTrackIds
-                    ? nextQueue.length < state.queueContext.allTrackIds.length
-                    : state.queueContext.hasNext,
+                  cursor: cursorUpdate && 'cursor' in cursorUpdate ? cursorUpdate.cursor : state.queueContext.cursor,
+                  hasNext:
+                    cursorUpdate && typeof cursorUpdate.hasNext === 'boolean'
+                      ? cursorUpdate.hasNext
+                      : state.queueContext.total
+                      ? nextQueue.length < state.queueContext.total
+                      : state.queueContext.allTrackIds
+                      ? nextQueue.length < state.queueContext.allTrackIds.length
+                      : state.queueContext.hasNext,
                 }
               : null,
           };
@@ -502,6 +521,37 @@ export const usePlayerStore = create<PlayerState>()(
               if (allTrackIds && allTrackIds.length > 0) {
                 return await loadBatchByIds(allTrackIds.map(String));
               }
+            } else if (queueContext.type === 'artist' && queueContext.id != null) {
+              const res = await getArtistPopularTracks(
+                Number(queueContext.id),
+                queueContext.cursor ?? null,
+                25
+              );
+              if (activeFetchContextId !== thisFetchContextId) return false;
+
+              if (res?.tracks && res.tracks.length > 0) {
+                const freshQueue = get().queue;
+                const existingIds = new Set(freshQueue.map((t) => String(t.id)));
+                const newTracks = res.tracks.filter((t) => !existingIds.has(String(t.id)));
+                const nextQueue = [...freshQueue, ...newTracks];
+                set((state) => ({
+                  queue: nextQueue,
+                  queueContext: state.queueContext
+                    ? {
+                        ...state.queueContext,
+                        offset: nextQueue.length,
+                        hasNext: res.hasMoreTracks,
+                        cursor: res.endCursor ?? null,
+                      }
+                    : null,
+                }));
+                return newTracks.length > 0;
+              } else {
+                set((state) => ({
+                  queueContext: state.queueContext ? { ...state.queueContext, hasNext: false } : null,
+                }));
+                return false;
+              }
             }
             return false;
           } catch (err) {
@@ -518,7 +568,7 @@ export const usePlayerStore = create<PlayerState>()(
         return activeQueueFetchPromise;
       },
 
-      startWave: (initialTracks, options) => {
+      startWave: (initialTracks, options, shortcutId, colors, shortcutTitle) => {
         if (!initialTracks || initialTracks.length === 0) return;
         playIntentGeneration++;
         activeNextTrackSeq++;
@@ -530,6 +580,9 @@ export const usePlayerStore = create<PlayerState>()(
           waveType: 'personal',
           waveArtist: null,
           waveTrack: null,
+          waveShortcutId: shortcutId ?? null,
+          waveShortcutTitle: shortcutTitle ?? null,
+          waveColors: colors ?? null,
           artistRadioPlayedCount: 0,
           trackRadioPlayedCount: 0,
           waveOptions: options ?? { popular: null, mood: 'energy:0.5,fun:0.5' },
@@ -573,6 +626,9 @@ export const usePlayerStore = create<PlayerState>()(
           waveType: 'artist',
           waveArtist: resolvedArtist,
           waveTrack: null,
+          waveShortcutId: null,
+          waveShortcutTitle: null,
+          waveColors: null,
           artistRadioPlayedCount: 0,
           trackRadioPlayedCount: 0,
           waveOptions: null,
@@ -614,6 +670,9 @@ export const usePlayerStore = create<PlayerState>()(
           waveType: 'track',
           waveArtist: null,
           waveTrack: resolvedTrack,
+          waveShortcutId: null,
+          waveShortcutTitle: null,
+          waveColors: null,
           artistRadioPlayedCount: 0,
           trackRadioPlayedCount: 0,
           waveOptions: null,
@@ -661,7 +720,7 @@ export const usePlayerStore = create<PlayerState>()(
         }),
 
       setWaveMood: (mood) => {
-        set({ waveMood: mood });
+        set({ waveMood: mood, waveColors: null, waveShortcutTitle: null });
         if (typeof document !== 'undefined') {
           const rgb = mood?.activeRgb ?? '112, 220, 85';
           document.documentElement.style.setProperty('--wave-mood-rgb', rgb);
@@ -1095,6 +1154,9 @@ export const usePlayerStore = create<PlayerState>()(
           waveType: 'personal',
           waveArtist: null,
           waveTrack: null,
+          waveShortcutId: null,
+          waveShortcutTitle: null,
+          waveColors: null,
           artistRadioPlayedCount: 0,
           trackRadioPlayedCount: 0,
           queueContext: null,
@@ -1149,6 +1211,9 @@ export const usePlayerStore = create<PlayerState>()(
         trackRadioPlayedCount: state.trackRadioPlayedCount,
         waveOptions: state.waveOptions,
         waveMood: state.waveMood,
+        waveShortcutId: state.waveShortcutId,
+        waveShortcutTitle: state.waveShortcutTitle,
+        waveColors: state.waveColors,
 
         // Queue context
         queueContext: state.queueContext,
@@ -1167,6 +1232,9 @@ export const usePlayerStore = create<PlayerState>()(
               ? state.queue.findIndex((t) => String(t.id) === String(state.currentTrack?.id))
               : 0;
             if (state.queueIndex < 0) state.queueIndex = 0;
+          }
+          if (state.isWaveMode && state.queueContext) {
+            state.queueContext = null;
           }
         }
       },

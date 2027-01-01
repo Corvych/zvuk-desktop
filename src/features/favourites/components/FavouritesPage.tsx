@@ -107,6 +107,9 @@ export function FavouritesPage() {
   const isFavoriteWavePlaying = isFavoriteWaveActive && isPlaying;
   const isLikedTracksPlaying =
     isPlaying && !isWaveMode && likedTracks.some((t) => t.id === currentTrack?.id);
+  const isLikedTrackPlaying = Boolean(
+    isPlaying && currentTrack?.id != null && likedTrackIds.has(Number(currentTrack.id))
+  );
 
   // ── Load next page of tracks ──────────────────────────────────────────────
   const loadMoreTracks = useCallback(async (offset: number) => {
@@ -132,8 +135,8 @@ export function FavouritesPage() {
         tracksStateRef.current.offset = nextOffset;
 
         // If player is playing from favourites, append new tracks to its queue
-        const { queueContext, appendToQueue } = usePlayerStore.getState();
-        if (queueContext?.type === 'favourites') {
+        const { queueContext, isWaveMode, appendToQueue } = usePlayerStore.getState();
+        if (!isWaveMode && queueContext?.type === 'favourites') {
           appendToQueue(res.items);
         }
       }
@@ -245,7 +248,7 @@ export function FavouritesPage() {
   const queueContext = usePlayerStore((s) => s.queueContext);
 
   useEffect(() => {
-    if (queueContext?.type === 'favourites' && queue.length > likedTracks.length) {
+    if (!isWaveMode && tracksInitialized && queueContext?.type === 'favourites' && queue.length > likedTracks.length) {
       setLikedTracks((prev) => {
         const existingIds = new Set(prev.map((t) => String(t.id)));
         const newTracks = queue.filter((t) => !existingIds.has(String(t.id)));
@@ -258,7 +261,7 @@ export function FavouritesPage() {
         return next;
       });
     }
-  }, [queue, queueContext, likedTracks.length]);
+  }, [queue, queueContext, isWaveMode, tracksInitialized, likedTracks.length]);
 
   // ── React to like/unlike changes from the store ───────────────────────────
   useEffect(() => {
@@ -500,7 +503,7 @@ export function FavouritesPage() {
       {/* ─── Favourites Backdrop Artwork (Frameless Right-Flank Background Bleed with Vignette) ─── */}
       <div className="artist-backdrop favorites-backdrop" data-audio-reactive="" aria-hidden="true">
         <div
-          className={`artist-backdrop__glow ${(isLikedTracksPlaying || isFavoriteWavePlaying) ? 'artist-backdrop__glow--reactive' : ''}`}
+          className={`artist-backdrop__glow ${isLikedTrackPlaying ? 'artist-backdrop__glow--reactive' : ''}`}
         >
           <div className="artist-backdrop__glow-outer" />
           <div className="artist-backdrop__glow-chromatic">

@@ -2122,41 +2122,78 @@ impl ZvukApiClient {
         })
     }
 
-    /// Curated / Editorial playlists from Zvuk for Discovery and Home Page.
-    pub async fn get_editorial_playlists(&self) -> Result<Vec<Playlist>, AppError> {
-        let path = format!(
-            "{}/grid/content?name=editorial_playlist&ranker_enabled=true",
-            TINY_API_URL
-        );
+    async fn fetch_grid_playlists(
+        &self,
+        base_url: &str,
+        query: &[(&str, &str)],
+        limit: Option<usize>,
+    ) -> Result<Vec<Playlist>, AppError> {
+        let path = format!("{}/grid/content", base_url);
         let headers = self.auth_headers().await?;
 
-        if let Ok(res) = self.http.get(&path).headers(headers).send().await {
-            if let Ok(body) = res.json::<Value>().await {
-                let mut ids = Vec::new();
-                if let Some(items) = body
-                    .get("result")
-                    .and_then(|r| r.get("page"))
-                    .and_then(|p| p.get("data"))
-                    .and_then(|d| d.as_array())
-                {
-                    for it in items.iter().take(12) {
-                        if let Some(id_val) = it.get("id") {
-                            if let Some(id_num) = id_val.as_i64() {
-                                ids.push(id_num.to_string());
-                            } else if let Some(id_str) = id_val.as_str() {
-                                ids.push(id_str.to_string());
+        match self.http.get(&path).query(query).headers(headers).send().await {
+            Ok(res) => {
+                if !res.status().is_success() {
+                    log::warn!("[Zvuk API] Grid playlists {} returned status {}", path, res.status());
+                    return Ok(Vec::new());
+                }
+                match res.json::<Value>().await {
+                    Ok(body) => {
+                        let mut ids = Vec::new();
+                        if let Some(items) = body
+                            .get("result")
+                            .and_then(|r| r.get("page"))
+                            .and_then(|p| p.get("data"))
+                            .and_then(|d| d.as_array())
+                        {
+                            let iter = items.iter().take(limit.unwrap_or(items.len()));
+                            for it in iter {
+                                if let Some(id_val) = it.get("id") {
+                                    if let Some(id_num) = id_val.as_i64() {
+                                        ids.push(id_num.to_string());
+                                    } else if let Some(id_str) = id_val.as_str() {
+                                        ids.push(id_str.to_string());
+                                    }
+                                }
                             }
                         }
+
+                        if !ids.is_empty() {
+                            return self.get_playlists_by_ids(&ids).await;
+                        }
+                        log::warn!("[Zvuk API] Grid playlists {} returned 0 IDs", path);
+                    }
+                    Err(e) => {
+                        log::warn!("[Zvuk API] Failed to parse grid playlists {} JSON: {}", path, e);
                     }
                 }
-
-                if !ids.is_empty() {
-                    return self.get_playlists_by_ids(&ids).await;
-                }
+            }
+            Err(e) => {
+                log::warn!("[Zvuk API] Failed to fetch grid playlists {}: {}", path, e);
             }
         }
 
         Ok(Vec::new())
+    }
+
+    /// Curated / Editorial playlists from Zvuk for Discovery and Home Page.
+    pub async fn get_editorial_playlists(&self) -> Result<Vec<Playlist>, AppError> {
+        self.fetch_grid_playlists(
+            TINY_API_URL,
+            &[("name", "editorial_playlist"), ("ranker_enabled", "true")],
+            Some(12),
+        )
+        .await
+    }
+
+    /// "Подборки" section playlists for Home Page.
+    pub async fn get_editorial_collections(&self) -> Result<Vec<Playlist>, AppError> {
+        self.fetch_grid_playlists(
+            "https://zvuk.com/api/tiny",
+            &[("name", "editorial_playlist"), ("title", "ВСЕ")],
+            None,
+        )
+        .await
     }
 
     pub async fn create_playlist(&self, req: &CreatePlaylistRequest) -> Result<Playlist, AppError> {
@@ -2749,8 +2786,14 @@ impl ZvukApiClient {
       }
       __typename
     }
-    popularTracks(limit: 20, offset: 0) @include(if: $withPopularTracks) {
-      ...PlayerTrackData
+    getCursorPopularTracks(cursor: null, limit: 20) @include(if: $withPopularTracks) {
+      page_info {
+        hasNextPage
+        endCursor
+      }
+      tracks {
+        ...PlayerTrackData
+      }
     }
     allTracks: popularTracks(limit: 200, offset: 0) {
       id
@@ -2863,8 +2906,20 @@ fragment PlayerTrackData on Track {
             .and_then(|c| c.get("likesCount"))
             .and_then(|l| l.as_u64());
 
-        let popular_tracks = artist_obj
-            .get("popularTracks")
+        let popular_page = artist_obj.get("getCursorPopularTracks");
+        let popular_tracks_end_cursor = popular_page
+            .and_then(|p| p.get("page_info"))
+            .and_then(|pi| pi.get("endCursor"))
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string());
+        let has_more_popular_tracks = popular_page
+            .and_then(|p| p.get("page_info"))
+            .and_then(|pi| pi.get("hasNextPage"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+
+        let popular_tracks = popular_page
+            .and_then(|p| p.get("tracks"))
             .and_then(|p| p.as_array())
             .map(|arr| {
                 arr.iter()
@@ -3014,6 +3069,8 @@ fragment PlayerTrackData on Track {
             genres,
             likes_count,
             popular_tracks,
+            has_more_popular_tracks,
+            popular_tracks_end_cursor,
             all_track_ids,
             actual_release,
             releases,
@@ -3124,6 +3181,108 @@ fragment PlayerTrackData on Track {
         Ok(ArtistReleasesPage {
             releases,
             has_more_releases,
+            end_cursor,
+        })
+    }
+
+    /// Fetches a paginated list of artist popular tracks using cursor and limit.
+    pub async fn get_artist_popular_tracks(
+        &self,
+        artist_id: i64,
+        cursor: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<ArtistPopularTracksPage, AppError> {
+        let query = r#"query getArtistCursorPopularTracks($ids: [ID!]!, $limit: Int!, $cursor: String, $withPreview: Boolean = false) {
+  getArtists(ids: $ids) {
+    title
+    getCursorPopularTracks(cursor: $cursor, limit: $limit) {
+      page_info {
+        hasNextPage
+        endCursor
+      }
+      tracks {
+        ...PlayerTrackData
+        release @include(if: $withPreview) {
+          date
+        }
+        stream @include(if: $withPreview) {
+          preview
+        }
+      }
+    }
+  }
+}
+
+fragment PlayerTrackData on Track {
+  id
+  title
+  lyrics
+  hasFlac
+  duration
+  explicit
+  availability
+  artistTemplate
+  childParam
+  mark
+  artists {
+    id
+    title
+    image {
+      src
+      palette
+    }
+    mark
+  }
+  release {
+    id
+    title
+    image {
+      src
+      palette
+    }
+  }
+  zchan
+  __typename
+}"#;
+
+        let variables = serde_json::json!({
+            "ids": [artist_id.to_string()],
+            "limit": limit.unwrap_or(25),
+            "cursor": cursor,
+            "withPreview": false,
+        });
+
+        let data = self
+            .graphql_op(query, variables, Some("getArtistCursorPopularTracks"))
+            .await?;
+
+        let artist_obj = data
+            .get("getArtists")
+            .and_then(|a| a.as_array())
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| AppError::NotFound(format!("Артист {} не найден", artist_id)))?;
+
+        let popular_page = artist_obj.get("getCursorPopularTracks");
+        let end_cursor = popular_page
+            .and_then(|p| p.get("page_info"))
+            .and_then(|pi| pi.get("endCursor"))
+            .and_then(|c| c.as_str())
+            .map(|s| s.to_string());
+        let has_more_tracks = popular_page
+            .and_then(|p| p.get("page_info"))
+            .and_then(|pi| pi.get("hasNextPage"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+
+        let tracks = popular_page
+            .and_then(|p| p.get("tracks"))
+            .and_then(|t| t.as_array())
+            .map(|arr| arr.iter().filter_map(parse_track_from_value).collect())
+            .unwrap_or_default();
+
+        Ok(ArtistPopularTracksPage {
+            tracks,
+            has_more_tracks,
             end_cursor,
         })
     }
@@ -3649,13 +3808,34 @@ fragment PlayerTrackData on Track {
             let mut opts_obj = serde_json::Map::new();
             if let Some(mood_val) = &opts.mood {
                 opts_obj.insert("mood".to_string(), serde_json::json!(mood_val));
-            } else {
-                opts_obj.insert("mood".to_string(), serde_json::json!("energy:0.5,fun:0.5"));
             }
             if let Some(pop) = &opts.popular {
                 if pop.is_number() || pop.is_null() {
                     opts_obj.insert("popular".to_string(), pop.clone());
                 }
+            }
+            if let Some(sit) = &opts.situation {
+                if !sit.is_null() {
+                    opts_obj.insert("situation".to_string(), sit.clone());
+                }
+            }
+            if let Some(lang) = &opts.language {
+                if !lang.is_null() {
+                    opts_obj.insert("language".to_string(), lang.clone());
+                }
+            }
+            if let Some(gen) = &opts.genre {
+                if !gen.is_null() {
+                    opts_obj.insert("genre".to_string(), gen.clone());
+                }
+            }
+            for (k, v) in &opts.extra {
+                if !v.is_null() && !opts_obj.contains_key(k) {
+                    opts_obj.insert(k.clone(), v.clone());
+                }
+            }
+            if opts_obj.is_empty() {
+                opts_obj.insert("mood".to_string(), serde_json::json!("energy:0.5,fun:0.5"));
             }
             variables["options"] = serde_json::Value::Object(opts_obj);
         }
@@ -3918,6 +4098,7 @@ fragment PlayerTrackData on Track {
         let options = PersonalWaveOptions {
             popular: pop_val,
             mood: Some(mood_str),
+            ..Default::default()
         };
         let tracks = self
             .get_personal_wave(None, Some(15), Some(options), None, None, None)
@@ -3961,6 +4142,135 @@ fragment PlayerTrackData on Track {
         }
 
         Ok(None)
+    }
+
+    /// Fetch companion stream/shortcut cards for the Home page ("Потоки").
+    pub async fn get_companion(&self) -> Result<Vec<Value>, AppError> {
+        let query = r#"query getCompanion {
+  companion {
+    items {
+      cardId
+      cardType
+      position
+      isReassigned
+      presentation {
+        explanation
+        colors {
+          backgroundDark
+          backgroundShade
+          background
+          wavePause
+          wavePlay
+          surfaceAccent
+          glowAccent
+        }
+      }
+      content {
+        __typename
+        ... on Artist {
+          id
+          title
+          image {
+            src
+            palette
+            paletteBottom
+          }
+        }
+        ... on Release {
+          id
+          title
+          trackCount
+          image {
+            src
+            palette
+            paletteBottom
+          }
+        }
+        ... on Playlist {
+          id
+          title
+          trackCount
+          generativeMeta {
+            generativeCover {
+              medium {
+                text
+              }
+            }
+          }
+          image {
+            src
+            palette
+            paletteBottom
+          }
+        }
+        ... on ShortCut {
+          id
+          title
+          title_user
+          type
+          options {
+            key
+            value
+            type
+          }
+          visualization {
+            id
+            config {
+              colors {
+                backgroundDark
+                backgroundShade
+                background
+                wavePause
+                wavePlay
+                surfaceAccent
+                glowAccent
+              }
+              animation {
+                type
+                wave {
+                  appearance {
+                    fillMode
+                    shapeBlend
+                    baseFrequency
+                    edgeFrequencyMultiplier
+                    baseSpeed
+                    edgeAmplitude
+                    peakAmplitude
+                    edgeThickness
+                    peakThickness
+                    focusPosition
+                  }
+                  reaction {
+                    amplitudeResponse
+                    thicknessResponse
+                    rhythmicity
+                    fluidity
+                  }
+                }
+              }
+              texts {
+                card_bottom
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+        let data = self
+            .graphql_op(query, serde_json::json!({}), Some("getCompanion"))
+            .await?;
+
+        let items = data
+            .get("companion")
+            .and_then(|c| c.get("items"))
+            .and_then(|i| i.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(items)
     }
 
     /// Fetch recommendations for the home screen dynamic block ("Рекомендуем послушать").

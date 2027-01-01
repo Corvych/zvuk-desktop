@@ -6,12 +6,12 @@ use crate::audio_engine::decoder::{
 use crate::audio_engine::hls::{
     decrypt_aes128_cbc, maybe_extract_ts_audio, parse_m3u8, pick_variant, HlsSegment, M3u8Playlist,
 };
-use crate::audio_engine::output::{AudioOutput, OutputShared};
+use crate::audio_engine::output::{AudioOutput, OutputShared, FADE_OUT};
 use dsee_kern::{DseeStreamConfig, DseeStreamProcessor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -68,52 +68,99 @@ enum WorkerCmd {
     Stop,
 }
 
-#[derive(Clone)]
+struct PreloadGate {
+    armed: Mutex<bool>,
+    cv: Condvar,
+    failed: AtomicBool,
+}
+
+impl PreloadGate {
+    fn new(armed: bool) -> Arc<Self> {
+        Arc::new(Self {
+            armed: Mutex::new(armed),
+            cv: Condvar::new(),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    fn is_armed(&self) -> bool {
+        *self.armed.lock().unwrap()
+    }
+
+    fn arm(&self) {
+        let mut guard = self.armed.lock().unwrap();
+        *guard = true;
+        self.cv.notify_all();
+    }
+
+    fn notify(&self) {
+        self.cv.notify_all();
+    }
+
+    /// Blocks until armed, cancelled, or stopped. Returns true if armed, false if cancelled/stopped.
+    fn wait_until_armed(
+        &self,
+        gen: u64,
+        gen_arc: &AtomicU64,
+        rx: &mpsc::Receiver<WorkerCmd>,
+    ) -> bool {
+        let mut guard = self.armed.lock().unwrap();
+        while !*guard {
+            if is_cancelled(gen, gen_arc) {
+                return false;
+            }
+            if let Ok(WorkerCmd::Stop) = rx.try_recv() {
+                return false;
+            }
+            let (next_guard, _) = self
+                .cv
+                .wait_timeout(guard, Duration::from_millis(40))
+                .unwrap();
+            guard = next_guard;
+        }
+        true
+    }
+}
+
 struct ActiveWorker {
-    gen: u64,
-    tx: mpsc::Sender<WorkerCmd>,
+    gen: Arc<AtomicU64>,
     shared: Arc<OutputShared>,
+    tx: mpsc::Sender<WorkerCmd>,
 }
 
-#[derive(Clone)]
-struct PrefetchedHls {
-    init_bytes: Option<Vec<u8>>,
-    segments: Vec<HlsSegment>,
-    total_duration: f64,
-    key_cache: HashMap<String, Vec<u8>>,
+struct PreloadedWorker {
+    url: String,
     quality: String,
-    fetched_at: Instant,
+    gen_id: u64,
+    gen: Arc<AtomicU64>,
+    shared: Arc<OutputShared>,
+    tx: mpsc::Sender<WorkerCmd>,
+    gate: Arc<PreloadGate>,
 }
 
-const HLS_PREFETCH_TTL_SECS: u64 = 240;
-
-#[inline]
-fn crossfade_s_curve(t: f32) -> f32 {
-    let clamped = t.clamp(0.0, 1.0);
-    0.5 - 0.5 * (std::f32::consts::PI * clamped).cos()
+struct EngineWorkers {
+    next_gen: u64,
+    active: Option<ActiveWorker>,
+    outgoing: Option<ActiveWorker>,
+    preloaded: Option<PreloadedWorker>,
 }
 
 pub struct NativeAudioEngine {
-    generation: Arc<AtomicU64>,
-    cancel_gen: Arc<AtomicU64>,
-    shared: Arc<Mutex<Arc<OutputShared>>>,
+    workers: Arc<Mutex<EngineWorkers>>,
     dsee_settings: Arc<Mutex<DseeSettings>>,
-    worker_tx: Arc<Mutex<Option<mpsc::Sender<WorkerCmd>>>>,
-    active_worker: Arc<Mutex<Option<ActiveWorker>>>,
-    hls_prefetch_cache: Arc<Mutex<HashMap<String, PrefetchedHls>>>,
     app_handle: Arc<Mutex<Option<AppHandle>>>,
 }
 
 impl NativeAudioEngine {
     pub fn new() -> Self {
         Self {
-            generation: Arc::new(AtomicU64::new(0)),
-            cancel_gen: Arc::new(AtomicU64::new(0)),
-            shared: Arc::new(Mutex::new(OutputShared::new(1.0, false))),
+            workers: Arc::new(Mutex::new(EngineWorkers {
+                next_gen: 0,
+                active: None,
+                outgoing: None,
+                preloaded: None,
+            })),
             dsee_settings: Arc::new(Mutex::new(DseeSettings::default())),
-            worker_tx: Arc::new(Mutex::new(None)),
-            active_worker: Arc::new(Mutex::new(None)),
-            hls_prefetch_cache: Arc::new(Mutex::new(HashMap::new())),
             app_handle: Arc::new(Mutex::new(None)),
         }
     }
@@ -131,17 +178,29 @@ impl NativeAudioEngine {
     }
 
     pub fn set_volume(&self, volume: f32, muted: bool) {
-        let shared = self.shared.lock().unwrap().clone();
-        shared
-            .volume_bits
-            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-        shared.muted.store(muted, Ordering::Relaxed);
+        let vol_bits = volume.clamp(0.0, 1.0).to_bits();
+        let workers = self.workers.lock().unwrap();
+        if let Some(active) = workers.active.as_ref() {
+            active.shared.volume_bits.store(vol_bits, Ordering::Relaxed);
+            active.shared.muted.store(muted, Ordering::Relaxed);
+        }
+        if let Some(outgoing) = workers.outgoing.as_ref() {
+            outgoing.shared.volume_bits.store(vol_bits, Ordering::Relaxed);
+            outgoing.shared.muted.store(muted, Ordering::Relaxed);
+        }
     }
 
     pub fn pause(&self) {
-        let shared = self.shared.lock().unwrap().clone();
-        shared.paused.store(true, Ordering::Relaxed);
-        shared.reset_levels();
+        let workers = self.workers.lock().unwrap();
+        if let Some(active) = workers.active.as_ref() {
+            active.shared.paused.store(true, Ordering::Relaxed);
+            active.shared.reset_levels();
+        }
+        if let Some(outgoing) = workers.outgoing.as_ref() {
+            outgoing.shared.paused.store(true, Ordering::Relaxed);
+            outgoing.shared.reset_levels();
+        }
+        drop(workers);
         emit_levels(
             &self.app_handle,
             &NativeAudioLevelsEvent {
@@ -154,30 +213,56 @@ impl NativeAudioEngine {
     }
 
     pub fn resume(&self) {
-        let shared = self.shared.lock().unwrap().clone();
-        shared.paused.store(false, Ordering::Relaxed);
+        let workers = self.workers.lock().unwrap();
+        if let Some(active) = workers.active.as_ref() {
+            active.shared.paused.store(false, Ordering::Relaxed);
+        }
+        if let Some(outgoing) = workers.outgoing.as_ref() {
+            outgoing.shared.paused.store(false, Ordering::Relaxed);
+        }
     }
 
     pub fn seek(&self, seconds: f64) {
-        if let Some(tx) = self.worker_tx.lock().unwrap().as_ref() {
-            let _ = tx.send(WorkerCmd::Seek(seconds.max(0.0)));
+        let mut workers = self.workers.lock().unwrap();
+        if let Some(outgoing) = workers.outgoing.take() {
+            outgoing.gen.fetch_add(1, Ordering::SeqCst);
+            let _ = outgoing.tx.send(WorkerCmd::Stop);
+            outgoing.shared.paused.store(true, Ordering::Relaxed);
+            outgoing.shared.reset_levels();
+        }
+        if let Some(active) = workers.active.as_ref() {
+            active.shared.cancel_fade();
+            let _ = active.tx.send(WorkerCmd::Seek(seconds.max(0.0)));
+        }
+    }
+
+    pub fn start_fade_out(&self, duration_secs: f64) {
+        let workers = self.workers.lock().unwrap();
+        if let Some(active) = workers.active.as_ref() {
+            active.shared.start_fade_out(duration_secs);
         }
     }
 
     pub fn stop(&self) {
-        let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.cancel_gen.store(new_gen, Ordering::SeqCst);
-        if let Some(prev) = self.active_worker.lock().unwrap().take() {
-            prev.shared.telemetry_active.store(false, Ordering::Release);
-            let _ = prev.tx.send(WorkerCmd::Stop);
+        let mut workers = self.workers.lock().unwrap();
+        if let Some(active) = workers.active.take() {
+            active.gen.fetch_add(1, Ordering::SeqCst);
+            let _ = active.tx.send(WorkerCmd::Stop);
+            active.shared.paused.store(true, Ordering::Relaxed);
+            active.shared.reset_levels();
         }
-        if let Some(tx) = self.worker_tx.lock().unwrap().take() {
-            let _ = tx.send(WorkerCmd::Stop);
+        if let Some(outgoing) = workers.outgoing.take() {
+            outgoing.gen.fetch_add(1, Ordering::SeqCst);
+            let _ = outgoing.tx.send(WorkerCmd::Stop);
+            outgoing.shared.paused.store(true, Ordering::Relaxed);
+            outgoing.shared.reset_levels();
         }
-        let shared = self.shared.lock().unwrap().clone();
-        shared.telemetry_active.store(false, Ordering::Release);
-        shared.paused.store(true, Ordering::Relaxed);
-        shared.reset_levels();
+        if let Some(pre) = workers.preloaded.take() {
+            pre.gen.fetch_add(1, Ordering::SeqCst);
+            let _ = pre.tx.send(WorkerCmd::Stop);
+            pre.gate.notify();
+        }
+        drop(workers);
         emit_levels(
             &self.app_handle,
             &NativeAudioLevelsEvent {
@@ -189,62 +274,99 @@ impl NativeAudioEngine {
         );
     }
 
-    pub fn prefetch(&self, url: String, quality: String, api_client: ZvukApiClient) {
+    pub fn preload(&self, url: String, quality: String, api_client: ZvukApiClient) {
         let url = crate::api_client::unwrap_local_proxy_url(&url).unwrap_or(url);
-        if !url.contains(".m3u8") {
-            return;
-        }
-        {
-            let mut cache = self.hls_prefetch_cache.lock().unwrap();
-            cache.retain(|_, v| v.fetched_at.elapsed() < Duration::from_secs(HLS_PREFETCH_TTL_SECS));
-            if let Some(existing) = cache.get(&url) {
-                if existing.quality == quality {
+        let (gen, gen_arc, new_shared, gate, rx) = {
+            let mut workers = self.workers.lock().unwrap();
+            if let Some(existing) = workers.preloaded.as_ref() {
+                if existing.url == url
+                    && existing.quality == quality
+                    && !existing.gate.failed.load(Ordering::Acquire)
+                    && !is_cancelled(existing.gen_id, &existing.gen)
+                {
                     return;
                 }
             }
-        }
-        let cache_arc = Arc::clone(&self.hls_prefetch_cache);
+
+            if let Some(old_pre) = workers.preloaded.take() {
+                old_pre.gen.fetch_add(1, Ordering::SeqCst);
+                let _ = old_pre.tx.send(WorkerCmd::Stop);
+                old_pre.gate.notify();
+            }
+
+            workers.next_gen += 1;
+            let gen = workers.next_gen;
+            let new_shared = OutputShared::new(1.0, false);
+            let gate = PreloadGate::new(false);
+            let (tx, rx) = mpsc::channel::<WorkerCmd>();
+            let gen_arc = Arc::new(AtomicU64::new(gen));
+
+            workers.preloaded = Some(PreloadedWorker {
+                url: url.clone(),
+                quality: quality.clone(),
+                gen_id: gen,
+                gen: Arc::clone(&gen_arc),
+                shared: Arc::clone(&new_shared),
+                tx,
+                gate: Arc::clone(&gate),
+            });
+
+            (gen, gen_arc, new_shared, gate, rx)
+        };
+
+        let dsee_arc = Arc::clone(&self.dsee_settings);
+        let app_arc = Arc::clone(&self.app_handle);
+
         thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
                 Ok(rt) => rt,
-                Err(_) => return,
-            };
-            let http = build_http_client();
-            if let Ok((init_bytes, segments, total_duration, key_cache)) =
-                load_hls_playlist(&url, &quality, &rt, &http, &api_client)
-            {
-                let mut cache = cache_arc.lock().unwrap();
-                cache.retain(|_, v| {
-                    v.fetched_at.elapsed() < Duration::from_secs(HLS_PREFETCH_TTL_SECS)
-                });
-                if cache.len() >= 8 {
-                    if let Some(oldest_key) = cache
-                        .iter()
-                        .min_by_key(|(_, v)| v.fetched_at)
-                        .map(|(k, _)| k.clone())
-                    {
-                        cache.remove(&oldest_key);
+                Err(e) => {
+                    gate.failed.store(true, Ordering::Release);
+                    if gate.is_armed() {
+                        emit_error(&app_arc, format!("Failed to create tokio runtime: {e}"));
+                    } else {
+                        log::warn!("[NativeAudioEngine] Preload runtime error: {e}");
                     }
+                    return;
                 }
-                cache.insert(
-                    url,
-                    PrefetchedHls {
-                        init_bytes,
-                        segments,
-                        total_duration,
-                        key_cache,
-                        quality,
-                        fetched_at: Instant::now(),
-                    },
-                );
+            };
+
+            let http = build_http_client();
+
+            let res = run_playback_loop(
+                gen,
+                &gen_arc,
+                &url,
+                &quality,
+                &new_shared,
+                &dsee_arc,
+                &app_arc,
+                &rx,
+                &rt,
+                &http,
+                &api_client,
+                Some(&gate),
+            );
+
+            if let Err(e) = res {
+                gate.failed.store(true, Ordering::Release);
+                if gate.is_armed()
+                    && !new_shared.is_outgoing.load(Ordering::Relaxed)
+                    && gen_arc.load(Ordering::SeqCst) == gen
+                {
+                    log::error!("[NativeAudioEngine] Playback error: {e}");
+                    emit_error(&app_arc, e);
+                } else {
+                    log::warn!("[NativeAudioEngine] Preload failed (will retry on play): {e}");
+                }
             }
         });
     }
 
-    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub fn play(
         &self,
         url: String,
@@ -252,167 +374,105 @@ impl NativeAudioEngine {
         volume: f32,
         muted: bool,
         start_paused: bool,
-        api_client: ZvukApiClient,
-    ) {
-        self.play_with_crossfade(url, quality, volume, muted, start_paused, 0, api_client);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn play_with_crossfade(
-        &self,
-        url: String,
-        quality: String,
-        volume: f32,
-        muted: bool,
-        start_paused: bool,
-        crossfade_ms: u64,
+        crossfade_secs: Option<f64>,
         api_client: ZvukApiClient,
     ) {
         let url = crate::api_client::unwrap_local_proxy_url(&url).unwrap_or(url);
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let prev_worker = self.active_worker.lock().unwrap().take();
-        let old_tx = self.worker_tx.lock().unwrap().take();
+        let promoted_or_spawn = {
+            let mut workers = self.workers.lock().unwrap();
+            workers.next_gen += 1;
+            let gen = workers.next_gen;
 
-        let do_crossfade = crossfade_ms >= 200
-            && !start_paused
-            && prev_worker.as_ref().is_some_and(|w| {
-                !w.shared.paused.load(Ordering::Relaxed)
-                    && !w.shared.playback_ended.load(Ordering::Acquire)
-            });
-
-        if do_crossfade {
-            if let Some(ref prev) = prev_worker {
-                prev.shared.telemetry_active.store(false, Ordering::Release);
-                self.cancel_gen.fetch_max(prev.gen, Ordering::SeqCst);
+            let crossfade = crossfade_secs.filter(|&s| s > 0.05 && !start_paused);
+            if let Some(fade_secs) = crossfade {
+                if let Some(old_out) = workers.outgoing.take() {
+                    old_out.gen.fetch_add(1, Ordering::SeqCst);
+                    let _ = old_out.tx.send(WorkerCmd::Stop);
+                    old_out.shared.paused.store(true, Ordering::Relaxed);
+                    old_out.shared.reset_levels();
+                }
+                if let Some(prev_active) = workers.active.take() {
+                    prev_active.shared.is_outgoing.store(true, Ordering::Release);
+                    if prev_active.shared.fade_mode.load(Ordering::Acquire) != FADE_OUT {
+                        prev_active.shared.start_fade_out(fade_secs);
+                    }
+                    workers.outgoing = Some(prev_active);
+                }
+            } else {
+                if let Some(active) = workers.active.take() {
+                    active.gen.fetch_add(1, Ordering::SeqCst);
+                    let _ = active.tx.send(WorkerCmd::Stop);
+                    active.shared.paused.store(true, Ordering::Relaxed);
+                    active.shared.reset_levels();
+                }
+                if let Some(outgoing) = workers.outgoing.take() {
+                    outgoing.gen.fetch_add(1, Ordering::SeqCst);
+                    let _ = outgoing.tx.send(WorkerCmd::Stop);
+                    outgoing.shared.paused.store(true, Ordering::Relaxed);
+                    outgoing.shared.reset_levels();
+                }
             }
-        } else {
-            self.cancel_gen.store(gen, Ordering::SeqCst);
-            if let Some(ref prev) = prev_worker {
-                prev.shared.telemetry_active.store(false, Ordering::Release);
-                let _ = prev.tx.send(WorkerCmd::Stop);
+
+            let promoted = if let Some(pre) = workers.preloaded.take() {
+                if pre.url == url
+                    && pre.quality == quality
+                    && !pre.gate.failed.load(Ordering::Acquire)
+                    && !is_cancelled(pre.gen_id, &pre.gen)
+                {
+                    Some(pre)
+                } else {
+                    pre.gen.fetch_add(1, Ordering::SeqCst);
+                    let _ = pre.tx.send(WorkerCmd::Stop);
+                    pre.gate.notify();
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(pre) = promoted {
+                pre.shared
+                    .volume_bits
+                    .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                pre.shared.muted.store(muted, Ordering::Relaxed);
+                pre.shared.paused.store(start_paused, Ordering::Relaxed);
+                if let Some(fade_secs) = crossfade {
+                    pre.shared.start_fade_in(fade_secs);
+                } else {
+                    pre.shared.cancel_fade();
+                }
+                pre.gate.arm();
+                workers.active = Some(ActiveWorker {
+                    gen: pre.gen,
+                    shared: pre.shared,
+                    tx: pre.tx,
+                });
+                None
+            } else {
+                let new_shared = OutputShared::new(volume.clamp(0.0, 1.0), muted);
+                new_shared.paused.store(start_paused, Ordering::Relaxed);
+                if let Some(fade_secs) = crossfade {
+                    new_shared.start_fade_in(fade_secs);
+                }
+
+                let (tx, rx) = mpsc::channel::<WorkerCmd>();
+                let gen_arc = Arc::new(AtomicU64::new(gen));
+                workers.active = Some(ActiveWorker {
+                    gen: Arc::clone(&gen_arc),
+                    shared: Arc::clone(&new_shared),
+                    tx,
+                });
+
+                Some((gen, gen_arc, new_shared, rx))
             }
-            if let Some(tx) = old_tx {
-                let _ = tx.send(WorkerCmd::Stop);
-            }
-        }
+        };
 
-        let new_shared = OutputShared::new(volume.clamp(0.0, 1.0), muted);
-        new_shared.paused.store(start_paused, Ordering::Relaxed);
-        if do_crossfade {
-            new_shared
-                .fade_gain_bits
-                .store(0.0_f32.to_bits(), Ordering::Relaxed);
-        }
-        *self.shared.lock().unwrap() = Arc::clone(&new_shared);
+        let Some((gen, gen_arc, new_shared, rx)) = promoted_or_spawn else {
+            return;
+        };
 
-        let (tx, rx) = mpsc::channel::<WorkerCmd>();
-        *self.worker_tx.lock().unwrap() = Some(tx.clone());
-        *self.active_worker.lock().unwrap() = Some(ActiveWorker {
-            gen,
-            tx,
-            shared: Arc::clone(&new_shared),
-        });
-
-        let gen_arc = Arc::clone(&self.generation);
-        let cancel_arc = Arc::clone(&self.cancel_gen);
         let dsee_arc = Arc::clone(&self.dsee_settings);
         let app_arc = Arc::clone(&self.app_handle);
-        let hls_cache = Arc::clone(&self.hls_prefetch_cache);
-
-        if do_crossfade {
-            if let Some(prev) = prev_worker {
-                let fade_in_shared = Arc::clone(&new_shared);
-                let fade_cancel_arc = Arc::clone(&self.cancel_gen);
-                let fade_gen_arc = Arc::clone(&self.generation);
-                let fade_duration = Duration::from_millis(crossfade_ms.clamp(200, 12000));
-                thread::spawn(move || {
-                    let wait_start = Instant::now();
-                    let mut ready = false;
-                    while wait_start.elapsed() < Duration::from_millis(4500) {
-                        if fade_cancel_arc.load(Ordering::SeqCst) >= gen
-                            || fade_gen_arc.load(Ordering::SeqCst) != gen
-                        {
-                            fade_in_shared
-                                .fade_gain_bits
-                                .store(1.0_f32.to_bits(), Ordering::Relaxed);
-                            prev.shared
-                                .fade_gain_bits
-                                .store(0.0_f32.to_bits(), Ordering::Relaxed);
-                            prev.shared.paused.store(true, Ordering::Relaxed);
-                            let _ = prev.tx.send(WorkerCmd::Stop);
-                            return;
-                        }
-                        if fade_in_shared.frames_played.load(Ordering::Relaxed) > 0 {
-                            ready = true;
-                            break;
-                        }
-                        if prev.shared.playback_ended.load(Ordering::Acquire) {
-                            fade_in_shared
-                                .fade_gain_bits
-                                .store(1.0_f32.to_bits(), Ordering::Relaxed);
-                            fade_cancel_arc.fetch_max(gen, Ordering::SeqCst);
-                            let _ = prev.tx.send(WorkerCmd::Stop);
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-
-                    if !ready {
-                        fade_in_shared
-                            .fade_gain_bits
-                            .store(1.0_f32.to_bits(), Ordering::Relaxed);
-                        prev.shared
-                            .fade_gain_bits
-                            .store(0.0_f32.to_bits(), Ordering::Relaxed);
-                        prev.shared.paused.store(true, Ordering::Relaxed);
-                        let _ = prev.tx.send(WorkerCmd::Stop);
-                        fade_cancel_arc.fetch_max(gen, Ordering::SeqCst);
-                        return;
-                    }
-
-                    let fade_start = Instant::now();
-                    loop {
-                        if fade_cancel_arc.load(Ordering::SeqCst) >= gen
-                            || fade_gen_arc.load(Ordering::SeqCst) != gen
-                        {
-                            fade_in_shared
-                                .fade_gain_bits
-                                .store(1.0_f32.to_bits(), Ordering::Relaxed);
-                            prev.shared
-                                .fade_gain_bits
-                                .store(0.0_f32.to_bits(), Ordering::Relaxed);
-                            prev.shared.paused.store(true, Ordering::Relaxed);
-                            let _ = prev.tx.send(WorkerCmd::Stop);
-                            return;
-                        }
-                        let t = (fade_start.elapsed().as_secs_f32()
-                            / fade_duration.as_secs_f32())
-                        .clamp(0.0, 1.0);
-                        let s = crossfade_s_curve(t);
-                        fade_in_shared
-                            .fade_gain_bits
-                            .store(s.to_bits(), Ordering::Relaxed);
-                        prev.shared
-                            .fade_gain_bits
-                            .store((1.0 - s).to_bits(), Ordering::Relaxed);
-                        if t >= 1.0 || prev.shared.playback_ended.load(Ordering::Acquire) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(15));
-                    }
-
-                    fade_in_shared
-                        .fade_gain_bits
-                        .store(1.0_f32.to_bits(), Ordering::Relaxed);
-                    prev.shared
-                        .fade_gain_bits
-                        .store(0.0_f32.to_bits(), Ordering::Relaxed);
-                    prev.shared.paused.store(true, Ordering::Relaxed);
-                    let _ = prev.tx.send(WorkerCmd::Stop);
-                    fade_cancel_arc.fetch_max(gen, Ordering::SeqCst);
-                });
-            }
-        }
 
         thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -430,21 +490,23 @@ impl NativeAudioEngine {
 
             let res = run_playback_loop(
                 gen,
-                &cancel_arc,
+                &gen_arc,
                 &url,
                 &quality,
                 &new_shared,
                 &dsee_arc,
                 &app_arc,
-                &hls_cache,
                 &rx,
                 &rt,
                 &http,
                 &api_client,
+                None,
             );
 
             if let Err(e) = res {
-                if !is_cancelled(gen, &cancel_arc) && gen_arc.load(Ordering::SeqCst) == gen {
+                if !new_shared.is_outgoing.load(Ordering::Relaxed)
+                    && gen_arc.load(Ordering::SeqCst) == gen
+                {
                     log::error!("[NativeAudioEngine] Playback error: {e}");
                     emit_error(&app_arc, e);
                 }
@@ -459,7 +521,10 @@ fn dsee_log(msg: &str) {
 }
 
 fn emit_error(app_arc: &Arc<Mutex<Option<AppHandle>>>, message: String) {
-    crate::api_client::ZvukApiClient::stream_debug_log(&format!("[NativeAudioEngine] ERROR: {}", message));
+    crate::api_client::ZvukApiClient::stream_debug_log(&format!(
+        "[NativeAudioEngine] ERROR: {}",
+        message
+    ));
     if let Some(app) = app_arc.lock().unwrap().as_ref() {
         let _ = app.emit("native-audio-error", serde_json::json!({ "message": message }));
     }
@@ -500,7 +565,7 @@ fn maybe_emit_telemetry(
     last_emit: &mut Instant,
     last_levels_emit: &mut Instant,
 ) {
-    if !shared.telemetry_active.load(Ordering::Acquire) {
+    if shared.is_outgoing.load(Ordering::Relaxed) {
         return;
     }
     let is_playing = !shared.paused.load(Ordering::Relaxed);
@@ -557,10 +622,11 @@ fn maybe_emit_telemetry(
     }
 }
 
-fn is_cancelled(gen: u64, cancel_gen_arc: &AtomicU64) -> bool {
-    gen < cancel_gen_arc.load(Ordering::SeqCst)
+fn is_cancelled(gen: u64, gen_arc: &AtomicU64) -> bool {
+    gen_arc.load(Ordering::SeqCst) != gen
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn run_playback_loop(
     gen: u64,
@@ -570,39 +636,19 @@ fn run_playback_loop(
     shared: &Arc<OutputShared>,
     dsee_arc: &Arc<Mutex<DseeSettings>>,
     app_arc: &Arc<Mutex<Option<AppHandle>>>,
-    hls_cache: &Arc<Mutex<HashMap<String, PrefetchedHls>>>,
     rx: &mpsc::Receiver<WorkerCmd>,
     rt: &tokio::runtime::Runtime,
     http: &reqwest::Client,
     api_client: &ZvukApiClient,
+    gate: Option<&Arc<PreloadGate>>,
 ) -> Result<(), String> {
     if is_cancelled(gen, gen_arc) {
         return Ok(());
     }
 
     if url.contains(".m3u8") {
-        let cached = {
-            let mut guard = hls_cache.lock().unwrap();
-            match guard.remove(url) {
-                Some(entry)
-                    if entry.quality == quality
-                        && entry.fetched_at.elapsed()
-                            < Duration::from_secs(HLS_PREFETCH_TTL_SECS) =>
-                {
-                    Some(entry)
-                }
-                _ => None,
-            }
-        };
-        let (init_bytes, segments, total_duration, key_cache) = match cached {
-            Some(entry) => (
-                entry.init_bytes,
-                entry.segments,
-                entry.total_duration,
-                entry.key_cache,
-            ),
-            None => load_hls_playlist(url, quality, rt, http, api_client)?,
-        };
+        let (init_bytes, segments, total_duration, key_cache) =
+            load_hls_playlist(url, quality, rt, http, api_client)?;
         log::info!(
             "[NativeAudioEngine] HLS loaded: {} segments, init_map={}, total_dur={:.1}s",
             segments.len(),
@@ -624,6 +670,7 @@ fn run_playback_loop(
             rx,
             rt,
             api_client,
+            gate,
         )
     } else {
         let ext = url
@@ -696,6 +743,7 @@ fn run_playback_loop(
             dsee_arc,
             app_arc,
             rx,
+            gate,
         )
     }
 }
@@ -1074,7 +1122,10 @@ fn push_with_backpressure(
 ) -> Option<PushInterrupt> {
     let mut offset = 0usize;
     while offset < samples.len() {
-        if is_cancelled(gen, gen_arc) {
+        if is_cancelled(gen, gen_arc)
+            || (shared.is_outgoing.load(Ordering::Relaxed)
+                && shared.fade_finished.load(Ordering::Acquire))
+        {
             return Some(PushInterrupt::Cmd(WorkerCmd::Stop));
         }
         if let Ok(cmd) = rx.try_recv() {
@@ -1391,6 +1442,7 @@ fn reset_for_seek(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn run_hls_playback(
     gen: u64,
     gen_arc: &Arc<AtomicU64>,
@@ -1405,6 +1457,7 @@ fn run_hls_playback(
     rx: &mpsc::Receiver<WorkerCmd>,
     _rt: &tokio::runtime::Runtime,
     api_client: &ZvukApiClient,
+    gate: Option<&Arc<PreloadGate>>,
 ) -> Result<(), String> {
     if segments.is_empty() {
         return Err("Empty HLS segment list".to_string());
@@ -1446,7 +1499,10 @@ fn run_hls_playback(
 
         loop {
             let processed = loop {
-                if is_cancelled(gen, gen_arc) {
+                if is_cancelled(gen, gen_arc)
+                    || (shared.is_outgoing.load(Ordering::Relaxed)
+                        && shared.fade_finished.load(Ordering::Acquire))
+                {
                     lookahead.cancel();
                     return Ok(());
                 }
@@ -1531,6 +1587,12 @@ fn run_hls_playback(
             f80 = seg.f80;
 
             if output_opt.is_none() {
+                if let Some(g) = gate {
+                    if !g.wait_until_armed(gen, gen_arc, rx) {
+                        lookahead.cancel();
+                        return Ok(());
+                    }
+                }
                 output_opt = Some(AudioOutput::open_with_retry(dsp_rate, Arc::clone(shared))?);
             }
 
@@ -1617,7 +1679,10 @@ fn run_hls_playback(
 
         shared.eof_pushed.store(true, Ordering::Release);
         while !shared.playback_ended.load(Ordering::Acquire) {
-            if is_cancelled(gen, gen_arc) {
+            if is_cancelled(gen, gen_arc)
+                || (shared.is_outgoing.load(Ordering::Relaxed)
+                    && shared.fade_finished.load(Ordering::Acquire))
+            {
                 return Ok(());
             }
             if let Ok(cmd) = rx.try_recv() {
@@ -1676,7 +1741,7 @@ fn run_hls_playback(
             thread::sleep(Duration::from_millis(20));
         }
 
-        if shared.telemetry_active.load(Ordering::Acquire) && !is_cancelled(gen, gen_arc) {
+        if !shared.is_outgoing.load(Ordering::Relaxed) {
             emit_ended(app_arc);
         }
         break;
@@ -1823,6 +1888,7 @@ fn spawn_dsee_worker(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn run_direct_playback(
     gen: u64,
     gen_arc: &AtomicU64,
@@ -1835,6 +1901,7 @@ fn run_direct_playback(
     dsee_arc: &Arc<Mutex<DseeSettings>>,
     app_arc: &Arc<Mutex<Option<AppHandle>>>,
     rx: &mpsc::Receiver<WorkerCmd>,
+    gate: Option<&Arc<PreloadGate>>,
 ) -> Result<(), String> {
     let settings = dsee_arc.lock().unwrap().clone();
     let is_lossless = codec_name.eq_ignore_ascii_case("flac")
@@ -1876,6 +1943,12 @@ fn run_direct_playback(
     } else {
         DirectDseeState::Bypass
     };
+
+    if let Some(g) = gate {
+        if !g.wait_until_armed(gen, gen_arc, rx) {
+            return Ok(());
+        }
+    }
 
     let mut output = AudioOutput::open_with_retry(target_dsp_rate, Arc::clone(shared))?;
     let mut raw_frame_offset = 0usize;
@@ -1940,7 +2013,10 @@ fn run_direct_playback(
 
     'outer: loop {
         loop {
-            if is_cancelled(gen, gen_arc) {
+            if is_cancelled(gen, gen_arc)
+                || (shared.is_outgoing.load(Ordering::Relaxed)
+                    && shared.fade_finished.load(Ordering::Acquire))
+            {
                 return Ok(());
             }
 
@@ -2023,6 +2099,11 @@ fn run_direct_playback(
                 let max_ahead = (output.device_rate as u64 / 2).max(4096);
                 let played_now = shared.frames_played.load(Ordering::Relaxed);
                 if pushed_frames_since_seek.saturating_sub(played_now) > max_ahead {
+                    if shared.is_outgoing.load(Ordering::Relaxed)
+                        && shared.fade_finished.load(Ordering::Acquire)
+                    {
+                        return Ok(());
+                    }
                     if let Ok(cmd) = rx.try_recv() {
                         match cmd {
                             WorkerCmd::Stop => return Ok(()),
@@ -2427,7 +2508,10 @@ fn run_direct_playback(
 
         shared.eof_pushed.store(true, Ordering::Release);
         while !shared.playback_ended.load(Ordering::Acquire) {
-            if is_cancelled(gen, gen_arc) {
+            if is_cancelled(gen, gen_arc)
+                || (shared.is_outgoing.load(Ordering::Relaxed)
+                    && shared.fade_finished.load(Ordering::Acquire))
+            {
                 return Ok(());
             }
             if let Ok(cmd) = rx.try_recv() {
@@ -2503,40 +2587,11 @@ fn run_direct_playback(
             thread::sleep(Duration::from_millis(20));
         }
 
-        if shared.telemetry_active.load(Ordering::Acquire) && !is_cancelled(gen, gen_arc) {
+        if !shared.is_outgoing.load(Ordering::Relaxed) {
             emit_ended(app_arc);
         }
         break;
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_crossfade_s_curve_endpoints_and_monotonicity() {
-        assert!((crossfade_s_curve(0.0) - 0.0).abs() < 1e-6);
-        assert!((crossfade_s_curve(0.5) - 0.5).abs() < 1e-6);
-        assert!((crossfade_s_curve(1.0) - 1.0).abs() < 1e-6);
-        let mut prev = 0.0_f32;
-        for step in 1..=20 {
-            let v = crossfade_s_curve(step as f32 / 20.0);
-            assert!(v >= prev && v <= 1.0);
-            prev = v;
-        }
-    }
-
-    #[test]
-    fn test_is_cancelled_respects_cancel_gen_watermark() {
-        let cancel_gen = AtomicU64::new(1);
-        assert!(is_cancelled(0, &cancel_gen));
-        assert!(!is_cancelled(1, &cancel_gen));
-        assert!(!is_cancelled(2, &cancel_gen));
-        cancel_gen.store(2, Ordering::SeqCst);
-        assert!(is_cancelled(1, &cancel_gen));
-        assert!(!is_cancelled(2, &cancel_gen));
-    }
 }

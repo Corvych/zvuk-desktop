@@ -10,19 +10,23 @@ import { useShallow } from 'zustand/react/shallow';
 import {
   getLikedTracks,
   getEditorialPlaylists,
+  getEditorialCollections,
   getPersonalWave,
   getArtistRadio,
   getTrackRadio,
   getMusicRecommendations,
   getListeningRecent,
+  getCompanion,
   type Track,
   type Playlist,
   type MusicRecommendationItem,
   type RecentItem,
+  type CompanionItem,
 } from '../../../api';
 import { useNavigate } from 'react-router-dom';
 import { SilaZvukaHero } from './SilaZvukaHero';
-import { pluralizeTracks, formatRelativeTime } from '../../../lib/formatters';
+import { CompanionCarousel } from './CompanionCarousel';
+import { formatRelativeTime } from '../../../lib/formatters';
 import { ArtistLinks } from '../../../components/ArtistLinks';
 import { PlaylistCover } from '../../playlists/components/PlaylistCover';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
@@ -31,12 +35,10 @@ import favouritesCover from '../../../assets/favourites_album_cover.jpg';
 
 
 export function HomePage() {
-  const { setQueue, startWave, currentTrack, togglePlay } = usePlayerStore(
+  const { setQueue, startWave } = usePlayerStore(
     useShallow((s) => ({
       setQueue: s.setQueue,
       startWave: s.startWave,
-      currentTrack: s.currentTrack,
-      togglePlay: s.togglePlay,
     }))
   );
   const navigate = useNavigate();
@@ -48,11 +50,15 @@ export function HomePage() {
   const [likedTracks, setLikedTracks] = useState<Track[]>([]);
   const [likedTotal, setLikedTotal] = useState(0);
   const [editorialPlaylists, setEditorialPlaylists] = useState<Playlist[]>([]);
+  const [collections, setCollections] = useState<Playlist[]>([]);
   const [recommendations, setRecommendations] = useState<MusicRecommendationItem[]>([]);
   const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
+  const [companionItems, setCompanionItems] = useState<CompanionItem[]>([]);
   const [loading, setLoading] = useState(true);
 
   const gridContainerRef = useRef<HTMLDivElement>(null);
+  const companionRowRef = useRef<HTMLDivElement>(null);
+  useDragToScroll(companionRowRef);
   const [gridColumns, setGridColumns] = useState<number>(() => {
     if (typeof window !== 'undefined') {
       const estimatedWidth = Math.max(300, window.innerWidth - 304);
@@ -89,11 +95,13 @@ export function HomePage() {
     async function loadHomeData() {
       try {
         setLoading(true);
-        const [likedRes, editorialRes, recRes, recentRes] = await Promise.allSettled([
+        const [likedRes, editorialRes, collectionsRes, recRes, recentRes, companionRes] = await Promise.allSettled([
           getLikedTracks(0, 10),
           getEditorialPlaylists(),
+          getEditorialCollections(),
           getMusicRecommendations(30, 0),
           getListeningRecent(30, 0),
+          getCompanion(),
         ]);
 
         if (!isSubscribed) return;
@@ -104,6 +112,9 @@ export function HomePage() {
         }
         if (editorialRes.status === 'fulfilled' && Array.isArray(editorialRes.value)) {
           setEditorialPlaylists(editorialRes.value);
+        }
+        if (collectionsRes.status === 'fulfilled' && Array.isArray(collectionsRes.value)) {
+          setCollections(collectionsRes.value);
         }
         if (recRes.status === 'fulfilled' && Array.isArray(recRes.value)) {
           const nonNull = recRes.value.filter((item) => {
@@ -127,6 +138,10 @@ export function HomePage() {
             return true;
           });
           setRecentItems(uniqueRecent);
+        }
+        if (companionRes.status === 'fulfilled' && Array.isArray(companionRes.value)) {
+          const sorted = [...companionRes.value].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+          setCompanionItems(sorted);
         }
       } catch (err) {
         console.error('[HomePage] Failed to load home data:', err);
@@ -154,14 +169,6 @@ export function HomePage() {
     } else {
       navigate('/favourites');
     }
-  };
-
-  const handleTrackClick = (track: Track, tracksList: Track[], index: number) => {
-    if (currentTrack?.id === track.id) {
-      togglePlay();
-      return;
-    }
-    setQueue(tracksList, index);
   };
 
   const handleRecentClick = (item: RecentItem) => {
@@ -326,52 +333,19 @@ export function HomePage() {
       <SilaZvukaHero />
 
       <div ref={gridContainerRef} style={{ position: 'relative', zIndex: 2 }}>
-        {/* Quick Access */}
-        <section className="mb-lg">
-        <h3 className="mb-md">Быстрый доступ</h3>
-        <div className="card-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', width: '100%' }}>
-          <QuickCard
-            title="Любимые треки"
-            subtitle={likedCount > 0 ? pluralizeTracks(likedCount) : 'Ваша коллекция'}
-            gradient="linear-gradient(135deg, rgba(142, 114, 235, 0.45) 0%, rgba(55, 45, 110, 0.7) 45%, rgba(24, 20, 52, 0.95) 100%)"
-            onClick={handlePlayLiked}
-            coverImage={favouritesCover}
-            icon={
-              <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-                <path d="M16 26C16 26 5 20 5 12C5 8 8 5 12 5C14 5 16 6 16 6C16 6 18 5 20 5C24 5 27 8 27 12C27 20 16 26 16 26Z" fill="white" fillOpacity="0.95"/>
-              </svg>
-            }
-          />
-          <QuickCard
-            title="Мои плейлисты"
-            subtitle="Созданные и сохранённые"
-            gradient="linear-gradient(135deg, rgba(112, 220, 85, 0.3) 0%, rgba(18, 50, 16, 0.8) 100%)"
-            onClick={() => navigate('/playlists')}
-            icon={
-              <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-                <path d="M6 8H22M6 14H18M6 20H14" stroke="#70dc55" strokeWidth="2.5" strokeLinecap="round"/>
-                <circle cx="24" cy="22" r="4" stroke="#70dc55" strokeWidth="2"/>
-                <path d="M28 10V22" stroke="#70dc55" strokeWidth="2"/>
-              </svg>
-            }
-          />
-          <QuickCard
-            title="Коллекция"
-            subtitle="Альбомы, треки и исполнители"
-            gradient="linear-gradient(135deg, rgba(30, 41, 59, 0.9) 0%, rgba(15, 23, 42, 0.95) 100%)"
-            onClick={() => navigate('/library')}
-            icon={
-              <svg width="28" height="28" viewBox="0 0 20 20" fill="none">
-                <path
-                  fill="white"
-                  fillOpacity="0.9"
-                  d="M4.583 1.667H3.75a.417.417 0 0 0-.417.416v15.834c0 .23.187.416.417.416h.833c.23 0 .417-.186.417-.416V2.083a.417.417 0 0 0-.417-.416m3.75 0H7.5a.417.417 0 0 0-.417.416v15.834c0 .23.187.416.417.416h.833c.23 0 .417-.186.417-.416V2.083a.417.417 0 0 0-.417-.416m3.75 0h-.833a.417.417 0 0 0-.417.416v15.834c0 .23.187.416.417.416h.833c.23 0 .417-.186.417-.416V2.083a.417.417 0 0 0-.417-.416m3.547.054-.82.145a.417.417 0 0 0-.339.482l2.75 15.593c.04.227.256.378.482.338l.821-.145a.417.417 0 0 0 .338-.482l-2.75-15.593a.417.417 0 0 0-.482-.338"
-                />
-              </svg>
-            }
-          />
-        </div>
-      </section>
+        {/* Потоки (Companion Carousel) */}
+        {(loading || companionItems.length > 0) && (
+          <section className="mb-lg">
+            <div ref={companionRowRef} className="card-scroll-row">
+              <CompanionCarousel
+                items={companionItems}
+                loading={loading}
+                likedCount={likedCount}
+                onPlayLiked={handlePlayLiked}
+              />
+            </div>
+          </section>
+        )}
 
       {/* Раздел Недавнее */}
       {(loading || recentItems.length > 0) && (
@@ -777,52 +751,122 @@ export function HomePage() {
         </HorizontalSection>
       )}
 
-      {/* Liked / Recent Tracks */}
-      {likedTracks.length > 0 && (
+      {/* Подборки */}
+      {(loading || collections.length > 0) && (
         <HorizontalSection
-          title="Мои любимые треки"
-          loading={false}
-          depsKey={likedTracks.length}
-          action={
-            <button
-              className="btn btn--ghost"
-              style={{ fontSize: '13px', color: 'var(--accent)' }}
-              onClick={() => navigate('/favourites')}
-            >
-              Все любимые →
-            </button>
-          }
+          title="Подборки"
+          loading={loading}
+          depsKey={`${loading}-${collections.length}`}
         >
-            {likedTracks.map((track, idx) => (
-              <div key={track.id} className="card" onClick={() => handleTrackClick(track, likedTracks, idx)}>
+          {loading ? (
+            Array.from({ length: gridColumns }).map((_, i) => (
+              <div key={i} className="card">
                 <div className="card__cover">
-                  {track.cover_url ? (
-                    <img src={track.cover_url} alt={track.title} loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                  ) : (
-                    <img src={favouritesCover} alt={track.title} loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                  )}
-                  <button className="card__play-btn card__play-overlay" title="Воспроизвести">
+                  <div className="skeleton" style={{ width: '100%', height: '100%' }} />
+                </div>
+                <div className="skeleton" style={{ width: '80%', height: '14px', marginBottom: '6px' }} />
+                <div className="skeleton" style={{ width: '60%', height: '12px' }} />
+              </div>
+            ))
+          ) : (
+            collections.map((pl) => (
+              <div key={pl.id} className="card" onClick={() => navigate(`/playlist/${pl.id}`)}>
+                <div className="card__cover">
+                  <PlaylistCover playlist={pl} />
+                  <button
+                    className="card__play-btn card__play-overlay"
+                    title="Воспроизвести"
+                    onClick={(e) => handlePlayPlaylist(e, pl)}
+                  >
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
                       <path d="M8 5v14l11-7z" />
                     </svg>
                   </button>
                 </div>
-                <div className="card__title">{track.title}</div>
-                <div className="card__subtitle">
-                  <ArtistLinks
-                    artists={track.artists}
-                    artistId={track.artist_id}
-                    artistName={track.artist}
-                  />
-                </div>
+                <div className="card__title">{pl.title}</div>
+                <div className="card__subtitle">{pl.description || `${pl.track_count || ''} треков`}</div>
               </div>
-
-            ))}
+            ))
+          )}
         </HorizontalSection>
       )}
       </div>
     </div>
   );
+}
+
+function useDragToScroll(ref: React.RefObject<HTMLDivElement | null>) {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+
+    let isPointerDown = false;
+    let hasDragged = false;
+    let startX = 0;
+    let startScrollLeft = 0;
+
+    const handleMouseMove = (e: MouseEvent) => {
+      if (!isPointerDown) return;
+      const dx = e.clientX - startX;
+      if (!hasDragged && Math.abs(dx) >= 5) {
+        hasDragged = true;
+        el.classList.add('is-dragging');
+      }
+      if (hasDragged) {
+        e.preventDefault();
+        el.scrollLeft = startScrollLeft - dx;
+      }
+    };
+
+    const handleMouseUp = () => {
+      if (!isPointerDown) return;
+      isPointerDown = false;
+      el.classList.remove('is-dragging');
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      if (hasDragged) {
+        window.setTimeout(() => {
+          hasDragged = false;
+        }, 0);
+      }
+    };
+
+    const handleMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      if (el.scrollWidth <= el.clientWidth) return;
+      isPointerDown = true;
+      hasDragged = false;
+      startX = e.clientX;
+      startScrollLeft = el.scrollLeft;
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+    };
+
+    const handleClickCapture = (e: MouseEvent) => {
+      if (hasDragged) {
+        e.preventDefault();
+        e.stopPropagation();
+        hasDragged = false;
+      }
+    };
+
+    const handleDragStart = (e: DragEvent) => {
+      e.preventDefault();
+    };
+
+    el.addEventListener('mousedown', handleMouseDown);
+    el.addEventListener('click', handleClickCapture, true);
+    el.addEventListener('dragstart', handleDragStart);
+
+    return () => {
+      el.classList.remove('is-dragging');
+      el.removeEventListener('mousedown', handleMouseDown);
+      el.removeEventListener('click', handleClickCapture, true);
+      el.removeEventListener('dragstart', handleDragStart);
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [ref]);
 }
 
 function HorizontalSection({
@@ -839,6 +883,7 @@ function HorizontalSection({
   children: React.ReactNode;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
+  useDragToScroll(rowRef);
   const [scrollState, setScrollState] = useState<{ left: boolean; right: boolean }>({
     left: false,
     right: false,
@@ -934,105 +979,5 @@ function HorizontalSection({
         {children}
       </div>
     </section>
-  );
-}
-
-function QuickCard({
-  title,
-  subtitle,
-  gradient,
-  icon,
-  coverImage,
-  onClick,
-}: {
-  title: string;
-  subtitle: string;
-  gradient: string;
-  icon?: React.ReactNode;
-  coverImage?: string;
-  onClick?: () => void;
-}) {
-  const pad = 16;
-  const iconRadius = 12;
-  const outerRadius = iconRadius + pad; // 28px: outer r = inner r + padding
-
-  return (
-    <div
-      className="card"
-      onClick={onClick}
-      style={{
-        background: gradient,
-        padding: `${pad}px`,
-        display: 'flex',
-        alignItems: 'center',
-        gap: '16px',
-        cursor: 'pointer',
-        transition: 'transform 0.18s ease, box-shadow 0.18s ease',
-        borderRadius: `${outerRadius}px`,
-        boxShadow: coverImage ? 'inset 0 0 0 1px rgba(255, 255, 255, 0.1)' : undefined,
-      }}
-    >
-      {coverImage && (
-        <>
-          <img
-            src={coverImage}
-            alt=""
-            aria-hidden="true"
-            style={{
-              position: 'absolute',
-              inset: 0,
-              width: '100%',
-              height: '100%',
-              objectFit: 'cover',
-              objectPosition: 'left center',
-              transform: 'scale(1.6)',
-              filter: 'blur(28px) saturate(1.35) brightness(0.75)',
-              pointerEvents: 'none',
-              zIndex: 0,
-            }}
-          />
-          <div
-            aria-hidden="true"
-            style={{
-              position: 'absolute',
-              inset: 0,
-              background:
-                'linear-gradient(90deg, rgba(24, 18, 52, 0.08) 0%, rgba(18, 14, 40, 0.48) 45%, rgba(14, 11, 32, 0.68) 100%)',
-              pointerEvents: 'none',
-              zIndex: 0,
-            }}
-          />
-        </>
-      )}
-      <div
-        style={{
-          position: 'relative',
-          zIndex: 1,
-          width: '46px',
-          height: '46px',
-          borderRadius: `${iconRadius}px`,
-          overflow: 'hidden',
-          background: coverImage ? 'transparent' : 'rgba(255, 255, 255, 0.12)',
-          backdropFilter: coverImage ? undefined : 'blur(8px)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          flexShrink: 0,
-          boxShadow: coverImage ? '0 4px 16px rgba(168, 142, 245, 0.22)' : undefined,
-        }}
-      >
-        {coverImage ? (
-          <img src={coverImage} alt={title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-        ) : (
-          icon
-        )}
-      </div>
-      <div style={{ position: 'relative', zIndex: 1, minWidth: 0, flex: 1 }}>
-        <div style={{ fontSize: '15px', fontWeight: 600, color: 'white', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</div>
-        <div style={{ fontSize: '12px', color: 'rgba(255,255,255,0.7)', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          {subtitle}
-        </div>
-      </div>
-    </div>
   );
 }

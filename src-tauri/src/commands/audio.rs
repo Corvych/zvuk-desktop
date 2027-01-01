@@ -9,25 +9,30 @@ pub fn native_audio_play(
     volume: f32,
     muted: bool,
     start_paused: bool,
-    crossfade_ms: Option<u64>,
+    crossfade_secs: Option<f64>,
     state: State<'_, AppState>,
 ) {
-    state.audio_engine.play_with_crossfade(
+    state.audio_engine.play(
         url,
         quality,
         volume,
         muted,
         start_paused,
-        crossfade_ms.unwrap_or(0),
+        crossfade_secs,
         state.api_client.clone(),
     );
 }
 
 #[tauri::command]
-pub fn native_audio_prefetch(url: String, quality: String, state: State<'_, AppState>) {
+pub fn native_audio_preload(url: String, quality: String, state: State<'_, AppState>) {
     state
         .audio_engine
-        .prefetch(url, quality, state.api_client.clone());
+        .preload(url, quality, state.api_client.clone());
+}
+
+#[tauri::command]
+pub fn native_audio_fade_out(duration_secs: f64, state: State<'_, AppState>) {
+    state.audio_engine.start_fade_out(duration_secs);
 }
 
 #[tauri::command]
@@ -63,4 +68,34 @@ pub fn native_audio_set_dsee(settings: DseeSettings, state: State<'_, AppState>)
 #[tauri::command]
 pub fn native_audio_get_dsee(state: State<'_, AppState>) -> DseeSettings {
     state.audio_engine.get_dsee_settings()
+}
+
+#[tauri::command]
+pub fn smtc_set_enabled(enabled: bool, state: State<'_, AppState>) {
+    state.smtc.set_enabled(enabled);
+}
+
+#[tauri::command]
+pub fn smtc_set_metadata(
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    cover_url: Option<String>,
+    can_prev: bool,
+    can_next: bool,
+    state: State<'_, AppState>,
+) {
+    state
+        .smtc
+        .set_metadata(title, artist, album, cover_url, can_prev, can_next);
+}
+
+#[tauri::command]
+pub fn smtc_set_playback_state(is_playing: bool, state: State<'_, AppState>) {
+    state.smtc.set_playback_state(is_playing);
+}
+
+#[tauri::command]
+pub fn smtc_set_timeline(position: f64, duration: f64, state: State<'_, AppState>) {
+    state.smtc.set_timeline(position, duration);
 }

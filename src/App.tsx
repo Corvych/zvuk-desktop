@@ -36,14 +36,25 @@ import { useWindowTitle } from './features/player/useWindowTitle';
 import { useClipboardPasteHandler } from './hooks/useClipboardPasteHandler';
 import { useFavouritesStore } from './features/favourites/favouritesStore';
 import { useDislikesStore } from './features/dislikes/dislikesStore';
-import { extractMonetThemeFromPalette, extractMonetFromImage, type MonetTheme } from './lib/monetPalette';
+import { extractMonetThemeFromPalette, extractMonetFromImage, parseHexToRgb, type MonetTheme } from './lib/monetPalette';
 import { usePlaylistModalStore } from './features/playlists/playlistModalStore';
 
 import { AuroraCanvas } from './components/AuroraCanvas';
 import { useAppearanceSettingsStore } from './features/settings/appearanceSettingsStore';
 import { initWindowFreezeListeners } from './lib/windowFreezeStore';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { MiniPlayerApp } from './features/miniPlayer/MiniPlayerApp';
+import { MiniPlayerGuideModal } from './features/miniPlayer/MiniPlayerGuideModal';
+import { useMiniPlayerSync } from './features/miniPlayer/useMiniPlayerSync';
 
-function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
+function AppShell({
+  isRevealed = true,
+  isBackgroundMode = false,
+}: {
+  isRevealed?: boolean;
+  isBackgroundMode?: boolean;
+}) {
   useAudioPlayer();
   useHotkeys();
   useMediaSession();
@@ -52,6 +63,7 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
   useClipboardPasteHandler();
   useAudioReactive();
   useWindowTitle();
+  useMiniPlayerSync();
 
   const location = useLocation();
   const isHome = location.pathname === '/';
@@ -59,6 +71,7 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
   const isFullscreenPlayerOpen = usePlayerStore((s) => s.isFullscreenPlayerOpen);
   const sidePanelTab = usePlayerStore((s) => s.sidePanelTab);
   const waveMood = usePlayerStore((s) => s.waveMood);
+  const waveColors = usePlayerStore((s) => s.waveColors);
   const isWaveMode = usePlayerStore((s) => s.isWaveMode);
   const waveType = usePlayerStore((s) => s.waveType);
   const waveArtist = usePlayerStore((s) => s.waveArtist);
@@ -113,6 +126,23 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
       document.documentElement.style.setProperty('--aurora-secondary-rgb', artistMonet.secondaryRgb);
       document.documentElement.style.setProperty('--aurora-tertiary-rgb', artistMonet.tertiaryRgb);
       document.documentElement.style.setProperty('--wave-mood-gradient', artistMonet.gradient);
+    } else if (isWaveMode && waveType === 'personal' && waveColors) {
+      const toRgbStr = (hex?: string | null, fallback = '112, 220, 85') => {
+        if (!hex) return fallback;
+        const parsed = parseHexToRgb(hex);
+        return parsed ? `${parsed[0]}, ${parsed[1]}, ${parsed[2]}` : fallback;
+      };
+      const primaryRgb = toRgbStr(waveColors.wavePlay || waveColors.surfaceAccent || waveColors.background);
+      const secondaryRgb = toRgbStr(waveColors.glowAccent || waveColors.surfaceAccent || waveColors.wavePlay, primaryRgb);
+      const tertiaryRgb = toRgbStr(waveColors.background || waveColors.backgroundShade || waveColors.backgroundDark, primaryRgb);
+
+      document.documentElement.style.setProperty('--wave-mood-rgb', primaryRgb);
+      document.documentElement.style.setProperty('--aurora-secondary-rgb', secondaryRgb);
+      document.documentElement.style.setProperty('--aurora-tertiary-rgb', tertiaryRgb);
+      document.documentElement.style.setProperty(
+        '--wave-mood-gradient',
+        `linear-gradient(135deg, rgb(${primaryRgb}) 0%, rgb(${secondaryRgb}) 55%, rgb(${tertiaryRgb}) 100%)`
+      );
     } else {
       const rgb = waveMood?.activeRgb ?? '112, 220, 85';
       document.documentElement.style.setProperty('--wave-mood-rgb', rgb);
@@ -120,7 +150,7 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
       document.documentElement.style.removeProperty('--aurora-tertiary-rgb');
       document.documentElement.style.removeProperty('--wave-mood-gradient');
     }
-  }, [artistMonet, waveMood]);
+  }, [artistMonet, isWaveMode, waveType, waveColors, waveMood]);
 
   useEffect(() => {
     const mainEl = mainAreaRef.current;
@@ -149,7 +179,11 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
       mainEl.removeEventListener('scroll', handleScroll);
       if (scrollTimer) clearTimeout(scrollTimer);
     };
-  }, [location.pathname]);
+  }, [location.pathname, isBackgroundMode]);
+
+  if (isBackgroundMode) {
+    return null;
+  }
 
   return (
     <div
@@ -198,6 +232,7 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
       <UpdateModal />
       <AddToPlaylistModal />
       <SberCastPairingModal />
+      <MiniPlayerGuideModal />
       <RightSidePanel />
       <PlayerBar />
       <FullscreenPlayer />
@@ -206,11 +241,49 @@ function AppShell({ isRevealed = true }: { isRevealed?: boolean }) {
 }
 
 export default function App() {
+  if (typeof window !== 'undefined' && window.location.pathname === '/mini') {
+    return <MiniPlayerApp />;
+  }
+  return <MainApp />;
+}
+
+function MainApp() {
   const { isLoading, isAuthenticated, isGuest, sessionCheckFailed, showLoginModal, checkAuth, closeLoginModal } = useAuthStore();
   const [showSplash, setShowSplash] = useState(true);
   const [isAppRevealed, setIsAppRevealed] = useState(false);
+  const [isBackgroundMode, setIsBackgroundMode] = useState(false);
   const [splashKey, setSplashKey] = useState(0);
   const lastAutoRetryRef = useRef(0);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    invoke<boolean>('is_background_mode')
+      .then((bg) => {
+        if (bg) {
+          setIsBackgroundMode(true);
+          setShowSplash(false);
+          setIsAppRevealed(true);
+        }
+      })
+      .catch(() => {});
+
+    listen<boolean>('app:background-mode', (event) => {
+      const bg = Boolean(event.payload);
+      setIsBackgroundMode(bg);
+      if (!bg) {
+        setShowSplash(false);
+        setIsAppRevealed(true);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     checkAuth();
@@ -259,7 +332,7 @@ export default function App() {
 
   return (
     <>
-      {showSplash && (
+      {showSplash && !isBackgroundMode && (
         <SplashScreen
           key={splashKey}
           isLoading={isLoading}
@@ -275,7 +348,7 @@ export default function App() {
         </BrowserRouter>
       ) : (
         <BrowserRouter>
-          <AppShell isRevealed={isAppRevealed || !showSplash} />
+          <AppShell isRevealed={isAppRevealed || !showSplash} isBackgroundMode={isBackgroundMode} />
       {showLoginModal && (
         <div
           style={{

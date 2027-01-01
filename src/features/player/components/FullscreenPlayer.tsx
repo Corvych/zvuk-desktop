@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { usePlayerStore } from '../playerStore';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { formatTime } from '../../../lib/formatters';
@@ -30,8 +31,7 @@ import { CrystalIcon } from '../../../components/CrystalIcon';
 import { DseeQualityToggle } from './DseeQualityToggle';
 import { useSberCastStore } from '../../sbercast/sbercastStore';
 import { SberCastButton } from '../../sbercast/components/SberCastButton';
-import { parseLyrics } from '../lyricsParser';
-import { lyricLinesToTTML } from '../ttmlConverter';
+import { convertLyricsToTTML } from '../ttmlConverter';
 import { AmLyricsView } from './AmLyricsView';
 import {
   useFullscreenSettingsStore,
@@ -76,11 +76,12 @@ const AudioRulerTrack: React.FC<AudioRulerTrackProps> = ({
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || duration <= 0) return;
     e.preventDefault();
     setIsDragging(true);
     const newTime = calculateTimeFromEvent(e);
     setDragTime(newTime);
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    e.currentTarget.setPointerCapture(e.pointerId);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -92,13 +93,19 @@ const AudioRulerTrack: React.FC<AudioRulerTrackProps> = ({
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDragging) return;
     const finalTime = calculateTimeFromEvent(e);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     setIsDragging(false);
     setDragTime(null);
     onSeek(finalTime);
   };
 
-  const handlePointerCancel = () => {
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDragging) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     setIsDragging(false);
     setDragTime(null);
   };
@@ -141,6 +148,7 @@ const AudioRulerTrack: React.FC<AudioRulerTrackProps> = ({
 
 // ─── Main Fullscreen Player Component ─────────────────────────────────────────
 export function FullscreenPlayer() {
+  const navigate = useNavigate();
   const isSberCastConnected = useSberCastStore((s) => s.isConnected);
   const {
     currentTrack,
@@ -490,12 +498,12 @@ export function FullscreenPlayer() {
   // Convert resolved lyrics to TTML for am-lyrics engine (BetterLyrics is already TTML)
   const lyricsTtml = useMemo(() => {
     if (!lyricsInfo?.lyrics) return undefined;
-    if (lyricsInfo.format === 'ttml') {
-      return lyricsInfo.lyrics;
-    }
-    const parsed = parseLyrics(lyricsInfo.lyrics, !!lyricsInfo.is_synced);
-    if (parsed.length === 0) return undefined;
-    return lyricLinesToTTML(parsed, !!lyricsInfo.is_synced, currentTrack?.duration);
+    return convertLyricsToTTML(
+      lyricsInfo.lyrics,
+      !!lyricsInfo.is_synced,
+      lyricsInfo.format,
+      currentTrack?.duration
+    );
   }, [lyricsInfo, currentTrack?.duration]);
 
   // Effective smooth time with user timing offset applied
@@ -576,6 +584,12 @@ export function FullscreenPlayer() {
   ]);
 
   if (!isFullscreenPlayerOpen || !currentTrack) return null;
+
+  const handleGoToAlbum = () => {
+    if (!currentTrack.album_id) return;
+    closeFullscreenPlayer();
+    navigate(`/album/${currentTrack.album_id}`);
+  };
 
   const upcomingQueue = queue.slice(queueIndex + 1);
 
@@ -688,7 +702,11 @@ export function FullscreenPlayer() {
           {/* Track Info Row */}
           <div className="fullscreen-player-card__info-row">
             <div className="fullscreen-player-card__meta">
-              <h2 className="fullscreen-player-card__title" title={currentTrack.title}>
+              <h2
+                className={`fullscreen-player-card__title${currentTrack.album_id ? ' fullscreen-player-card__title--clickable' : ''}`}
+                onClick={currentTrack.album_id ? handleGoToAlbum : undefined}
+                title={currentTrack.title}
+              >
                 {currentTrack.title}
               </h2>
               <div className="fullscreen-player-card__artist">
@@ -696,6 +714,7 @@ export function FullscreenPlayer() {
                   artists={currentTrack.artists}
                   artistId={currentTrack.artist_id}
                   artistName={currentTrack.artist}
+                  onNavigate={closeFullscreenPlayer}
                 />
               </div>
             </div>
@@ -771,8 +790,7 @@ export function FullscreenPlayer() {
                         type="button"
                         onClick={() => {
                           setIsMoreMenuOpen(false);
-                          closeFullscreenPlayer();
-                          window.location.hash = `/album/${currentTrack.album_id}`;
+                          handleGoToAlbum();
                         }}
                       >
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

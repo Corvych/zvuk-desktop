@@ -121,6 +121,7 @@ export function useAudioPlayer() {
   const crossfadeTriggeredForRef = useRef<string | number | null>(null);
   const armedCrossfadeRef = useRef<ArmedCrossfade | null>(null);
   const pendingCrossfadeRef = useRef<PendingCrossfade | null>(null);
+  const nativeCrossfadeRef = useRef<{ secs: number; triggeredAt: number } | null>(null);
   const fadeRafRef = useRef<number | null>(null);
   const lastCastTrackIdRef = useRef<string | null>(null);
   const loadingTimerRef = useRef<number | null>(null);
@@ -152,6 +153,17 @@ export function useAudioPlayer() {
   const prevUseNativeAudioRef = useRef<boolean>(useNativeAudioSettingsStore.getState().useNativeAudio);
 
   const [reloadNonce, setReloadNonce] = useState(0);
+
+  const nativeSeekGuardRef = useRef<{ target: number; until: number } | null>(null);
+  const preloadedNextRef = useRef<{
+    trackId: string | number;
+    quality: string;
+    streamInfo: StreamInfo;
+  } | null>(null);
+  const preloadingNextRef = useRef<{
+    trackId: string | number;
+    quality: string;
+  } | null>(null);
 
   const isSberCastConnected = useSberCastStore((state) => state.isConnected);
   const prevSberCastConnectedRef = useRef(isSberCastConnected);
@@ -266,6 +278,7 @@ export function useAudioPlayer() {
 
   const cancelCrossfade = useCallback(() => {
     armedCrossfadeRef.current = null;
+    nativeCrossfadeRef.current = null;
     if (fadeRafRef.current !== null) {
       cancelAnimationFrame(fadeRafRef.current);
       fadeRafRef.current = null;
@@ -426,8 +439,7 @@ export function useAudioPlayer() {
       streamUrl: string,
       startTime: number,
       reqSeq: number,
-      streamInfo: StreamInfo,
-      crossfadeMs = 0
+      streamInfo: StreamInfo
     ) => {
       if (reqSeq !== loadSeqRef.current || deckId !== activeDeckRef.current) return;
       const audio = deckAudioRefs.current[deckId];
@@ -441,6 +453,12 @@ export function useAudioPlayer() {
         const state = usePlayerStore.getState();
         useNativeAudioSettingsStore.getState().setLiveDseeInfo(null);
         useNativeAudioSettingsStore.getState().syncToBackend();
+        let crossfadeSecs: number | undefined;
+        if (nativeCrossfadeRef.current) {
+          const elapsedSecs = (performance.now() - nativeCrossfadeRef.current.triggeredAt) / 1000;
+          crossfadeSecs = Math.max(0.5, nativeCrossfadeRef.current.secs - elapsedSecs);
+          nativeCrossfadeRef.current = null;
+        }
         nativeAwaitingInvokeRef.current = true;
         invoke('native_audio_play', {
           url: streamUrl,
@@ -448,7 +466,7 @@ export function useAudioPlayer() {
           volume: state.volume,
           muted: state.isMuted,
           startPaused: !state.isPlaying,
-          crossfadeMs: crossfadeMs > 0 ? Math.round(crossfadeMs) : 0,
+          crossfadeSecs,
         })
           .then(() => {
             nativeAwaitingInvokeRef.current = false;
@@ -975,14 +993,21 @@ export function useAudioPlayer() {
 
     if (useNativeAudioSettingsStore.getState().useNativeAudio) {
       if (activeTrackIdRef.current === currentTrack?.id && deckReadyRef.current[deckId]) {
+        nativeCrossfadeRef.current = null;
+        nativeSeekGuardRef.current = { target: seekTarget, until: performance.now() + 500 };
         if (usePlayerStore.getState().isPlaying) {
           beginStreamLoading(false);
         }
         pendingSeekRef.current = null;
         invoke('native_audio_seek', { seconds: seekTarget }).catch((err) => {
           console.warn('[NativeAudio] Seek error:', err);
+          nativeSeekGuardRef.current = null;
           endStreamLoading();
         });
+        const { crossfadeDuration, duration } = usePlayerStore.getState();
+        if (duration && seekTarget < duration - crossfadeDuration - 0.5) {
+          crossfadeTriggeredForRef.current = null;
+        }
         setProgress(seekTarget);
       } else {
         pendingSeekRef.current = seekTarget;
@@ -1032,6 +1057,12 @@ export function useAudioPlayer() {
       quality,
       reloadNonce,
     };
+
+    const isNativeCrossfade =
+      useNativeAudioSettingsStore.getState().useNativeAudio &&
+      nativeCrossfadeRef.current !== null &&
+      !isQualitySwitch &&
+      !isRecoveryReload;
 
     if (!currentTrack) {
       loadSeqRef.current++;
@@ -1090,37 +1121,33 @@ export function useAudioPlayer() {
       prevMeta.trackId === armed.fromTrackId;
 
     let targetDeck: DeckId = activeDeckRef.current;
-    let nativeCrossfadeMs = 0;
-    if (canCrossfade && armed) {
+    if (isNativeCrossfade) {
+      setProgress(0);
+      clearSeekTarget();
+      pendingSeekRef.current = null;
+    } else if (canCrossfade && armed && !useNative) {
       armedCrossfadeRef.current = null;
-      if (useNative) {
-        nativeCrossfadeMs = Math.max(200, Math.round(armed.durationMs));
-        setProgress(0);
-        clearSeekTarget();
-        pendingSeekRef.current = null;
-      } else {
-        const incomingDeck: DeckId = armed.outgoingDeck === 0 ? 1 : 0;
-        const outgoingAudio = deckAudioRefs.current[armed.outgoingDeck];
-        const remMs =
-          outgoingAudio && outgoingAudio.duration && !isNaN(outgoingAudio.duration) && outgoingAudio.duration > outgoingAudio.currentTime
-            ? (outgoingAudio.duration - outgoingAudio.currentTime) * 1000
-            : armed.durationMs;
-        stopDeck(incomingDeck);
-        activeDeckRef.current = incomingDeck;
-        targetDeck = incomingDeck;
-        pendingCrossfadeRef.current = {
-          outgoingDeck: armed.outgoingDeck,
-          incomingDeck,
-          targetSeq: reqSeq,
-          durationMs: Math.max(500, Math.min(armed.durationMs, remMs)),
-          startTime: performance.now(),
-          incomingStartTime: null,
-        };
-        startCrossfadeLoop();
-        setProgress(0);
-        clearSeekTarget();
-        pendingSeekRef.current = null;
-      }
+      const incomingDeck: DeckId = armed.outgoingDeck === 0 ? 1 : 0;
+      const outgoingAudio = deckAudioRefs.current[armed.outgoingDeck];
+      const remMs =
+        outgoingAudio && outgoingAudio.duration && !isNaN(outgoingAudio.duration) && outgoingAudio.duration > outgoingAudio.currentTime
+          ? (outgoingAudio.duration - outgoingAudio.currentTime) * 1000
+          : armed.durationMs;
+      stopDeck(incomingDeck);
+      activeDeckRef.current = incomingDeck;
+      targetDeck = incomingDeck;
+      pendingCrossfadeRef.current = {
+        outgoingDeck: armed.outgoingDeck,
+        incomingDeck,
+        targetSeq: reqSeq,
+        durationMs: Math.max(500, Math.min(armed.durationMs, remMs)),
+        startTime: performance.now(),
+        incomingStartTime: null,
+      };
+      startCrossfadeLoop();
+      setProgress(0);
+      clearSeekTarget();
+      pendingSeekRef.current = null;
     } else {
       cancelCrossfade();
       targetDeck = activeDeckRef.current;
@@ -1161,7 +1188,7 @@ export function useAudioPlayer() {
         ? usePlayerStore.getState().progress || 0
         : null;
 
-    if (!canCrossfade && usePlayerStore.getState().isPlaying) {
+    if (!canCrossfade && !isNativeCrossfade && usePlayerStore.getState().isPlaying) {
       beginStreamLoading(true);
     }
 
@@ -1172,7 +1199,19 @@ export function useAudioPlayer() {
           isRecoveryReload &&
           recoveryRef.current?.trackId === currentTrack.id &&
           recoveryRef.current.stage !== 'initial';
-        const streamInfo = await getStreamUrl(currentTrack.id, effectiveQuality, forceRefresh);
+        const cachedPreload =
+          useNative &&
+          !forceRefresh &&
+          preloadedNextRef.current?.trackId === currentTrack.id &&
+          preloadedNextRef.current?.quality === effectiveQuality
+            ? preloadedNextRef.current.streamInfo
+            : null;
+        if (cachedPreload) {
+          preloadedNextRef.current = null;
+          preloadingNextRef.current = null;
+        }
+        const streamInfo =
+          cachedPreload ?? (await getStreamUrl(currentTrack.id, effectiveQuality, forceRefresh));
         if (reqSeq !== loadSeqRef.current || activeDeckRef.current !== targetDeck) return;
         if (useSberCastStore.getState().isConnected) {
           endStreamLoading();
@@ -1203,7 +1242,7 @@ export function useAudioPlayer() {
         }
 
         activeTrackIdRef.current = currentTrack.id;
-        attachStream(targetDeck, streamInfo.url, startTime, reqSeq, streamInfo, nativeCrossfadeMs);
+        attachStream(targetDeck, streamInfo.url, startTime, reqSeq, streamInfo);
       } catch (err) {
         if (reqSeq !== loadSeqRef.current) return;
         console.error('[Audio Player] Failed to fetch stream URL:', err);
@@ -1466,6 +1505,8 @@ export function useAudioPlayer() {
     useNativeAudioSettingsStore.getState().syncToBackend();
     if (!useNativeAudio) {
       useNativeAudioSettingsStore.getState().setLiveDseeInfo(null);
+      preloadedNextRef.current = null;
+      preloadingNextRef.current = null;
       invoke('native_audio_stop').catch(() => {});
       if (engineToggled && usePlayerStore.getState().currentTrack) {
         deckReadyRef.current[activeDeckRef.current] = false;
@@ -1535,41 +1576,19 @@ export function useAudioPlayer() {
         endStreamLoading();
       }
       const p = event.payload;
-      setProgress(p.position);
+      const seekGuard = nativeSeekGuardRef.current;
+      if (seekGuard) {
+        if (performance.now() < seekGuard.until && Math.abs(p.position - seekGuard.target) > 1.0) {
+          // Ignore stale telemetry emitted before WorkerCmd::Seek takes effect
+        } else {
+          nativeSeekGuardRef.current = null;
+          setProgress(p.position);
+        }
+      } else {
+        setProgress(p.position);
+      }
       if (p.duration > 0 && Math.abs(p.duration - usePlayerStore.getState().duration) > 0.5) {
         setDuration(p.duration);
-      }
-      if (p.isPlaying && p.duration > 0) {
-        const state = usePlayerStore.getState();
-        const remaining = p.duration - p.position;
-        if (remaining <= 18 && remaining > 0.25) {
-          maybePrefetchNextTrack(state);
-        }
-        const canAdvance =
-          state.repeat !== 'one' &&
-          (state.isWaveMode ||
-            (state.queueContext?.hasNext ?? false) ||
-            state.queueIndex < state.queue.length - 1 ||
-            state.repeat === 'all');
-        if (
-          state.crossfadeEnabled &&
-          state.crossfadeDuration > 0 &&
-          canAdvance &&
-          state.currentTrack &&
-          crossfadeTriggeredForRef.current !== state.currentTrack.id &&
-          p.duration > state.crossfadeDuration + 2 &&
-          remaining <= state.crossfadeDuration &&
-          remaining > 0.25
-        ) {
-          crossfadeTriggeredForRef.current = state.currentTrack.id;
-          armedCrossfadeRef.current = {
-            fromTrackId: state.currentTrack.id,
-            outgoingDeck: activeDeckRef.current,
-            durationMs: Math.min(state.crossfadeDuration, remaining) * 1000,
-            startedAt: performance.now(),
-          };
-          nextTrack(false);
-        }
       }
       useNativeAudioSettingsStore.getState().setLiveDseeInfo({
         dspActive: p.dspActive,
@@ -1579,12 +1598,108 @@ export function useAudioPlayer() {
         f76Active: p.f76Active,
         f80Active: p.f80Active,
       });
+
+      const state = usePlayerStore.getState();
+      const canAdvance =
+        state.repeat !== 'one' &&
+        (state.isWaveMode ||
+          (state.queueContext?.hasNext ?? false) ||
+          state.queueIndex < state.queue.length - 1 ||
+          state.repeat === 'all');
+
+      if (
+        state.crossfadeEnabled &&
+        state.crossfadeDuration > 0 &&
+        state.isPlaying &&
+        p.isPlaying &&
+        canAdvance &&
+        state.currentTrack &&
+        activeTrackIdRef.current === state.currentTrack.id &&
+        crossfadeTriggeredForRef.current !== state.currentTrack.id &&
+        p.duration > state.crossfadeDuration + 2
+      ) {
+        const remaining = p.duration - p.position;
+        const preloadLeadSecs = state.crossfadeDuration + 12;
+
+        if (!state.shuffle && remaining <= preloadLeadSecs && remaining > state.crossfadeDuration) {
+          let nextCandidate: Track | null = null;
+          if (state.queueIndex + 1 < state.queue.length) {
+            nextCandidate = state.queue[state.queueIndex + 1];
+          } else if (state.repeat === 'all' && state.queue.length > 0) {
+            nextCandidate = state.queue[0];
+          }
+
+          if (nextCandidate && nextCandidate.id !== state.currentTrack.id) {
+            const targetId = nextCandidate.id;
+            const targetQuality = state.quality;
+            const alreadyLoaded =
+              preloadedNextRef.current?.trackId === targetId &&
+              preloadedNextRef.current?.quality === targetQuality;
+            const alreadyLoading =
+              preloadingNextRef.current?.trackId === targetId &&
+              preloadingNextRef.current?.quality === targetQuality;
+
+            if (!alreadyLoaded && !alreadyLoading) {
+              preloadingNextRef.current = { trackId: targetId, quality: targetQuality };
+              getStreamUrl(targetId, targetQuality)
+                .then((streamInfo) => {
+                  if (
+                    preloadingNextRef.current?.trackId !== targetId ||
+                    preloadingNextRef.current?.quality !== targetQuality
+                  ) {
+                    return;
+                  }
+                  if (!useNativeAudioSettingsStore.getState().useNativeAudio) return;
+                  preloadedNextRef.current = {
+                    trackId: targetId,
+                    quality: targetQuality,
+                    streamInfo,
+                  };
+                  invoke('native_audio_preload', {
+                    url: streamInfo.url,
+                    quality: targetQuality,
+                  }).catch((err) => {
+                    console.warn('[NativeAudio] Preload invoke failed:', err);
+                  });
+                })
+                .catch((err) => {
+                  console.warn('[NativeAudio] Preload getStreamUrl failed:', err);
+                })
+                .finally(() => {
+                  if (
+                    preloadingNextRef.current?.trackId === targetId &&
+                    preloadingNextRef.current?.quality === targetQuality
+                  ) {
+                    preloadingNextRef.current = null;
+                  }
+                });
+            }
+          }
+        }
+
+        if (remaining <= state.crossfadeDuration && remaining > 0.15) {
+          crossfadeTriggeredForRef.current = state.currentTrack.id;
+          const fadeSecs = Math.min(state.crossfadeDuration, remaining);
+          nativeCrossfadeRef.current = {
+            secs: fadeSecs,
+            triggeredAt: performance.now(),
+          };
+          nextTrack(false);
+        }
+      }
     }).then((fn) => {
       unlistenState = fn;
     });
 
     listen('native-audio-ended', () => {
       if (!useNativeAudioSettingsStore.getState().useNativeAudio) return;
+      if (
+        loadingSeqRef.current !== null ||
+        nativeAwaitingInvokeRef.current ||
+        nativeCrossfadeRef.current !== null
+      ) {
+        return;
+      }
       resetNativeAudioLevels();
       deckReadyRef.current[activeDeckRef.current] = false;
       activeTrackIdRef.current = null;

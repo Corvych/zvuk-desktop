@@ -128,6 +128,8 @@ export interface ArtistDetail {
   genres: ArtistGenre[];
   likesCount?: number | null;
   popularTracks: Track[];
+  hasMorePopularTracks: boolean;
+  popularTracksEndCursor?: string | null;
   allTrackIds: number[];
   actualRelease?: ArtistRelease | null;
   releases: ArtistRelease[];
@@ -139,6 +141,12 @@ export interface ArtistDetail {
 export interface ArtistReleasesPage {
   releases: ArtistRelease[];
   hasMoreReleases: boolean;
+  endCursor?: string | null;
+}
+
+export interface ArtistPopularTracksPage {
+  tracks: Track[];
+  hasMoreTracks: boolean;
   endCursor?: string | null;
 }
 
@@ -211,6 +219,125 @@ export interface PersonalWaveContentInput {
 export interface PersonalWaveOptions {
   popular?: number | string | null;
   mood?: string | null;
+  situation?: string[] | null;
+  language?: string | string[] | null;
+  genre?: Record<string, unknown> | Record<string, unknown>[] | null;
+  [key: string]: unknown;
+}
+
+export interface CompanionColors {
+  backgroundDark?: string | null;
+  backgroundShade?: string | null;
+  background?: string | null;
+  wavePause?: string | null;
+  wavePlay?: string | null;
+  surfaceAccent?: string | null;
+  glowAccent?: string | null;
+}
+
+export interface CompanionImage {
+  src: string;
+  palette?: string | null;
+  paletteBottom?: string | null;
+}
+
+export interface CompanionShortCutOption {
+  key: string;
+  value: string;
+  type: string;
+}
+
+export interface CompanionWaveAppearance {
+  fillMode?: number | null;
+  shapeBlend?: number | null;
+  baseFrequency?: number | null;
+  edgeFrequencyMultiplier?: number | null;
+  baseSpeed?: number | null;
+  edgeAmplitude?: number | null;
+  peakAmplitude?: number | null;
+  edgeThickness?: number | null;
+  peakThickness?: number | null;
+  focusPosition?: number | null;
+}
+
+export interface CompanionWaveReaction {
+  amplitudeResponse?: number | null;
+  thicknessResponse?: number | null;
+  rhythmicity?: number | null;
+  fluidity?: number | null;
+}
+
+export interface CompanionShortCut {
+  __typename: 'ShortCut';
+  id: string;
+  title: string;
+  title_user?: string | null;
+  type?: string | null;
+  options?: CompanionShortCutOption[];
+  visualization?: {
+    id?: number | null;
+    config?: {
+      colors?: CompanionColors | null;
+      animation?: {
+        type?: string | null;
+        wave?: {
+          appearance?: CompanionWaveAppearance | null;
+          reaction?: CompanionWaveReaction | null;
+        } | null;
+      } | null;
+      texts?: {
+        card_bottom?: string | null;
+      } | null;
+    } | null;
+  } | null;
+}
+
+export interface CompanionArtist {
+  __typename: 'Artist';
+  id: string;
+  title: string;
+  image?: CompanionImage | null;
+}
+
+export interface CompanionRelease {
+  __typename: 'Release';
+  id: string;
+  title: string;
+  trackCount?: number | null;
+  image?: CompanionImage | null;
+}
+
+export interface CompanionPlaylist {
+  __typename: 'Playlist';
+  id: string;
+  title: string;
+  trackCount?: number | null;
+  generativeMeta?: {
+    generativeCover?: {
+      medium?: {
+        text?: string | null;
+      } | null;
+    } | null;
+  } | null;
+  image?: CompanionImage | null;
+}
+
+export type CompanionContent =
+  | CompanionShortCut
+  | CompanionArtist
+  | CompanionRelease
+  | CompanionPlaylist;
+
+export interface CompanionItem {
+  cardId: string;
+  cardType: string;
+  position: number;
+  isReassigned: boolean;
+  presentation?: {
+    explanation?: string | null;
+    colors?: CompanionColors | null;
+  } | null;
+  content?: CompanionContent | null;
 }
 
 export interface TunerSettings {
@@ -382,6 +509,9 @@ export const getArtist = (id: number) =>
 export const getArtistReleases = (id: number, cursor?: string, limit?: number) =>
   invoke<ArtistReleasesPage>('get_artist_releases', { id, cursor, limit });
 
+export const getArtistPopularTracks = (id: number, cursor?: string | null, limit?: number) =>
+  invoke<ArtistPopularTracksPage>('get_artist_popular_tracks', { id, cursor, limit });
+
 export const getStreamUrl = (id: number, quality: string, forceRefresh = false) =>
   invoke<StreamInfo>('get_stream_url', { id, quality, forceRefresh });
 
@@ -417,6 +547,9 @@ export const getUserPlaylists = (offset: number, limit: number) =>
 
 export const getEditorialPlaylists = () =>
   invoke<Playlist[]>('get_editorial_playlists');
+
+export const getEditorialCollections = () =>
+  invoke<Playlist[]>('get_editorial_collections');
 
 export const createPlaylist = (title: string, description?: string) =>
   invoke<Playlist>('create_playlist', { title, description });
@@ -551,6 +684,9 @@ export const tuneFlow = (
 export const getMusicRecommendations = (limit?: number, offset?: number) =>
   invoke<MusicRecommendationItem[]>('get_music_recommendations', { limit, offset });
 
+export const getCompanion = () =>
+  invoke<CompanionItem[]>('get_companion');
+
 export const getArtistRadio = (
   artistId: string | number,
   cursor?: number,
@@ -649,9 +785,21 @@ export const updateDiscordActivity = (activity: DiscordActivity | null) =>
 export const getDiscordStatus = () =>
   invoke<DiscordStatus>('get_discord_status');
 
-export const updateTaskbarPlayback = (isPlaying: boolean, canPrev: boolean, canNext: boolean) => {
+export const updateTaskbarPlayback = (
+  isPlaying: boolean,
+  canPrev: boolean,
+  canNext: boolean,
+  isLiked: boolean,
+  canLike: boolean
+) => {
   if (!isTauri()) return Promise.resolve();
-  return invoke<void>('update_taskbar_playback', { isPlaying, canPrev, canNext }).catch(() => {});
+  return invoke<void>('update_taskbar_playback', {
+    isPlaying,
+    canPrev,
+    canNext,
+    isLiked,
+    canLike,
+  }).catch(() => {});
 };
 
 export const setPlaybackPowerAssertion = (active: boolean): Promise<boolean> => {
