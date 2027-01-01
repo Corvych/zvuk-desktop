@@ -327,8 +327,6 @@ a:hover {
   pointer-events: none;
   z-index: 10;
   opacity: 1;
-  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.95) 70%, rgba(0, 0, 0, 0) 100%);
-  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.95) 70%, rgba(0, 0, 0, 0) 100%);
 }
 
 /* Layer 1: Dominant upper glow spanning top-center and top-right */
@@ -413,8 +411,11 @@ a:hover {
   height: 1100px;
   background: radial-gradient(ellipse 96% 74% at 50% 8%,
       rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.26) 0%,
-      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.13) 42%,
-      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.04) 74%,
+      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.19) 24%,
+      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.12) 44%,
+      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.06) 62%,
+      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.025) 78%,
+      rgba(var(--aurora-rgb, var(--wave-mood-rgb, 112, 220, 85)), 0.008) 90%,
       transparent 100%);
   transform: scale(calc(1 + var(--audio-bass, 0) * 0.15));
   opacity: calc(0.65 + var(--audio-energy, 0) * 0.35);

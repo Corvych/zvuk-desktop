@@ -16,7 +16,11 @@ void main() {
 `;
 
 const FRAG_SHADER_SOURCE = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 
 uniform vec2 u_resolution;
 uniform float u_time;
@@ -26,8 +30,15 @@ uniform float u_bass;
 uniform float u_mid;
 uniform float u_energy;
 
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+// Interleaved gradient noise (overflow-safe in both highp and fp16 mediump)
+float ign(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// C2-smooth quintic step with guaranteed edge0 < edge1
+float smootherstep01(float x) {
+  float t = clamp(x, 0.0, 1.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
 void main() {
@@ -62,36 +73,46 @@ void main() {
   // Specular sheen along the crests (soft, velvety highlight)
   float sheen = pow(max(f1 * 0.7 + f2 * 0.5, 0.0001), 2.2) * 0.32;
 
-  // Soft valley modulation — preserve deep shadows without punching black holes in ambient wash
-  float depth = mix(0.28, 1.0, smoothstep(0.04, 0.62, folds));
+  // Gently dissolve fold contrast before the bottom fade so wave troughs don't carve
+  // dark diagonal stripes into the transition toward #0A0A0F
+  float dissolveZone = smootherstep01((y - 0.28) / 0.60);
+  float foldPresence = 1.0 - dissolveZone * 0.82;
 
-  // Smooth vertical decay from top to bottom (edge0 < edge1 per GLSL ES 1.0 spec)
-  float falloffBase = 1.0 - smoothstep(0.06, 0.98, y);
-  float falloff = pow(max(falloffBase, 0.0001), 1.25) * (1.0 - smoothstep(0.92, 1.0, y));
+  float depthFloor = mix(0.32, 0.78, dissolveZone);
+  float depth = mix(depthFloor, 1.0, smoothstep(0.04, 0.62, folds));
 
-  // Continuous ambient volumetric background glow (never zeroed by wave troughs)
-  float ambient = exp(-y * 2.15) * 0.34;
-  float waveBody = (folds * 0.78 + sheen * 0.58) * depth;
+  // Single C2-continuous vertical falloff down to 0 well above canvas bottom (no Mach band)
+  float falloff = 1.0 - smootherstep01((y - 0.08) / 0.89);
+
+  // Continuous ambient volumetric base + gradually softened wave relief
+  float ambient = exp(-y * 1.75) * 0.34;
+  float waveBody = (folds * 0.78 + sheen * 0.58) * depth * foldPresence;
 
   // Audio-reactive intensity
   float intensity = (ambient + waveBody) * falloff;
   intensity *= (0.80 + u_bass * 0.40 + u_energy * 0.30);
 
-  // Rich color grading: deep velvety shadow -> vibrant mid -> silky crests
-  vec3 shadowCol = u_color1 * 0.28;
+  // Rich color grading: deep velvety shadow -> vibrant mid -> silky crests;
+  // blend shadow floor upward in the tail so fading pixels don't darken faster than alpha
+  vec3 shadowCol = u_color1 * mix(0.30, 0.56, dissolveZone);
   vec3 midCol = u_color1 * 0.92;
   vec3 crestCol = mix(u_color1 * 1.06, u_color2 * 0.96, 0.38);
 
-  float foldMix = clamp(folds * 1.05 + ambient * 0.45, 0.0, 1.0);
+  float foldMix = clamp((folds * 1.05 * foldPresence) + ambient * 0.55 + dissolveZone * 0.18, 0.0, 1.0);
   vec3 col = mix(shadowCol, midCol, foldMix);
-  col = mix(col, crestCol, clamp(sheen * 1.08, 0.0, 0.8));
+  col = mix(col, crestCol, clamp(sheen * 1.08 * foldPresence, 0.0, 0.8));
 
-  // Subtle organic grain
-  float grain = (hash(gl_FragCoord.xy + fract(u_time * 0.1)) - 0.5) * 0.024;
-  col = clamp(col + vec3(grain), 0.0, 1.0);
+  // Screen-space triangular dither across both RGB and alpha to eliminate 8-bit dark banding
+  float dither = ign(gl_FragCoord.xy) + ign(gl_FragCoord.xy + vec2(17.0, 31.0)) - 1.0;
+  float rgbGrain = (ign(gl_FragCoord.xy + vec2(37.0, 11.0)) - 0.5) * 0.020;
 
-  float alpha = clamp(intensity * 1.22, 0.0, 0.92);
-  gl_FragColor = vec4(col, alpha);
+  float baseAlpha = clamp(intensity * 1.22, 0.0, 0.92);
+  float ditherMask = smoothstep(0.0, 0.012, baseAlpha);
+  float alpha = clamp(baseAlpha + dither * (1.25 / 255.0) * ditherMask, 0.0, 0.92);
+
+  vec3 premulRgb = clamp(col + vec3(rgbGrain), 0.0, 1.0) * alpha;
+  premulRgb = clamp(premulRgb + vec3(dither * (0.85 / 255.0) * smoothstep(0.0, 0.012, alpha)), 0.0, alpha);
+  gl_FragColor = vec4(premulRgb, alpha);
 }
 `;
 
@@ -138,7 +159,7 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
         antialias: false,
         depth: false,
         stencil: false,
-        premultipliedAlpha: false,
+        premultipliedAlpha: true,
         // Kept true so SilaZvukaHero can sample the WebGL canvas via drawImage without black/empty frames
         preserveDrawingBuffer: true,
       });
