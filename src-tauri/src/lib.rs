@@ -1,4 +1,6 @@
 mod api_client;
+#[cfg(target_os = "macos")]
+mod audio_proxy;
 mod audio_engine;
 mod audio_session;
 mod background;
@@ -6,6 +8,7 @@ mod commands;
 mod discord_rpc;
 mod error;
 mod models;
+mod power_assertion;
 mod sbercast;
 mod smtc;
 mod state;
@@ -114,7 +117,8 @@ pub fn run() {
                 .with_denylist(&["mini", "sberid-login"])
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all()
-                        .difference(tauri_plugin_window_state::StateFlags::VISIBLE),
+                        .difference(tauri_plugin_window_state::StateFlags::VISIBLE)
+                        .difference(tauri_plugin_window_state::StateFlags::DECORATIONS),
                 )
                 .build(),
         )
@@ -237,6 +241,8 @@ pub fn run() {
                 }
             }
             commands::auth::start_global_auth_listener(app.handle().clone());
+            #[cfg(target_os = "macos")]
+            app.state::<AppState>().api_client.start_audio_proxy();
             if commands::settings::get_mini_player_enabled() {
                 let saved_shortcut = commands::settings::get_saved_mini_shortcut();
                 if let Err(e) = commands::window::register_mini_shortcut(app.handle(), &saved_shortcut) {
@@ -289,11 +295,15 @@ pub fn run() {
             commands::tracks::get_artist_releases,
             commands::tracks::get_artist_popular_tracks,
             commands::tracks::get_stream_url,
+            commands::tracks::prefetch_stream_url,
+            commands::tracks::probe_stream_url,
+            commands::tracks::set_playback_power_assertion,
             commands::tracks::get_lyrics,
             commands::tracks::fetch_audio_key,
             commands::tracks::fetch_proxy,
             commands::tracks::fetch_image_bytes,
             commands::tracks::resolve_redirect,
+            commands::tracks::log_playback_debug,
 
             // Search
             commands::search::search,
@@ -393,6 +403,19 @@ pub fn run() {
             commands::sbercast::sbercast_seek,
         ])
 
-        .run(tauri::generate_context!())
-        .expect("error while running zvuk-desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building zvuk-desktop")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                if app_handle
+                    .get_webview_window("main")
+                    .is_some_and(|w| !w.is_visible().unwrap_or(true))
+                {
+                    background::reveal_main_window(app_handle);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }

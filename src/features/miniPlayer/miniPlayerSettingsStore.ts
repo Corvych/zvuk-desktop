@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { invoke } from '@tauri-apps/api/core';
+import { isMacOS } from '../../lib/platform';
 import type { MiniPlayerStyle } from './types';
 
 export const DEFAULT_MINI_PLAYER_SHORTCUT = 'Alt+Backquote';
@@ -103,9 +104,9 @@ export const useMiniPlayerSettingsStore = create<MiniPlayerSettingsState>()(
 
 /** Format Tauri shortcut string into a human-friendly label for UI display. */
 export function formatShortcutLabel(shortcut: string): string {
-  const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
   return shortcut
-    .replace(/CommandOrControl/g, isMac ? 'Cmd' : 'Ctrl')
+    .replace(/CommandOrControl/g, isMacOS ? 'Cmd' : 'Ctrl')
+    .replace(/\bAlt\b/g, isMacOS ? 'Option' : 'Alt')
     .replace(/\bBackquote\b/g, '~')
     .replace(/\+/g, ' + ');
 }

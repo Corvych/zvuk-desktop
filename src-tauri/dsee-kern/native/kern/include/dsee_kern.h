@@ -7,10 +7,14 @@
 extern "C" {
 #endif
 
+#ifdef _WIN32
 #ifdef DSEE_BUILDING
 #define DSEE_API __declspec(dllexport)
 #else
 #define DSEE_API __declspec(dllimport)
+#endif
+#else
+#define DSEE_API
 #endif
 
 typedef struct {

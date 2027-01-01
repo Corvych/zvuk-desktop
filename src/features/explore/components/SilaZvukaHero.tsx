@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
-import { usePlayerStore } from '../../player/playerStore';
+import { beginPlayIntent, isPlayIntentCurrent, usePlayerStore } from '../../player/playerStore';
 import { useShallow } from 'zustand/react/shallow';
+import { showToast } from '../../../components/Toast';
 import { getPersonalWave, getArtistRadio, getTrackRadio, type PersonalWaveOptions } from '../../../api';
 import { useAudioReactive } from '../../player/useAudioReactive';
 import { WaveTunerModal, type WaveTunerState } from './WaveTunerModal';
@@ -114,15 +115,22 @@ export function SilaZvukaHero() {
       return;
     }
 
+    const intent = beginPlayIntent();
+
     if (waveType === 'artist' && waveArtist) {
       try {
         setLoading(true);
         const res = await getArtistRadio(waveArtist.id, 0, 25);
+        if (!isPlayIntentCurrent(intent)) return;
         if (res?.tracks && res.tracks.length > 0) {
           startArtistWave(waveArtist, res.tracks);
+        } else {
+          showToast('Не удалось загрузить радио артиста', 'error');
         }
       } catch (err) {
+        if (!isPlayIntentCurrent(intent)) return;
         console.error('[SilaZvukaHero] Failed to resume artist wave:', err);
+        showToast('Не удалось загрузить радио артиста', 'error');
       } finally {
         setLoading(false);
       }
@@ -133,11 +141,16 @@ export function SilaZvukaHero() {
       try {
         setLoading(true);
         const res = await getTrackRadio(waveTrack.id, 0, 25);
+        if (!isPlayIntentCurrent(intent)) return;
         if (res?.tracks && res.tracks.length > 0) {
           startTrackWave(waveTrack, res.tracks);
+        } else {
+          showToast('Не удалось загрузить радио трека', 'error');
         }
       } catch (err) {
+        if (!isPlayIntentCurrent(intent)) return;
         console.error('[SilaZvukaHero] Failed to resume track wave:', err);
+        showToast('Не удалось загрузить радио трека', 'error');
       } finally {
         setLoading(false);
       }
@@ -149,11 +162,16 @@ export function SilaZvukaHero() {
       const opts = customOptions ?? waveOptions ?? null;
       const waveTypeParam = waveMood?.discovery === 'favorite' ? 'FAVTRACKS' : null;
       const tracks = await getPersonalWave(null, 15, opts || undefined, 'AMAZME', waveTypeParam);
+      if (!isPlayIntentCurrent(intent)) return;
       if (tracks && tracks.length > 0) {
         startWave(tracks, opts);
+      } else {
+        showToast('Не удалось загрузить «Мой поток»', 'error');
       }
     } catch (err) {
+      if (!isPlayIntentCurrent(intent)) return;
       console.error('[SilaZvukaHero] Failed to start wave:', err);
+      showToast('Не удалось запустить «Мой поток»', 'error');
     } finally {
       setLoading(false);
     }
@@ -183,13 +201,17 @@ export function SilaZvukaHero() {
     const waveType = state.discovery === 'favorite' ? 'FAVTRACKS' : null;
 
     if (isWaveMode) {
+      const intent = beginPlayIntent();
       try {
         const tunedTracks = await getPersonalWave(null, 15, options, 'AMAZME', waveType);
+        if (!isPlayIntentCurrent(intent)) return;
         if (tunedTracks && tunedTracks.length > 0) {
           startWave(tunedTracks, options);
         }
       } catch (err) {
+        if (!isPlayIntentCurrent(intent)) return;
         console.error('[SilaZvukaHero] Failed to tune flow:', err);
+        showToast('Не удалось обновить «Мой поток»', 'error');
       }
     }
   };
@@ -203,14 +225,18 @@ export function SilaZvukaHero() {
     setWaveOptions(defaultOptions);
 
     if (isWaveMode) {
+      const intent = beginPlayIntent();
       try {
         setLoading(true);
         const tracks = await getPersonalWave(null, 15, defaultOptions, 'AMAZME', null);
+        if (!isPlayIntentCurrent(intent)) return;
         if (tracks && tracks.length > 0) {
           startWave(tracks, defaultOptions);
         }
       } catch (err) {
+        if (!isPlayIntentCurrent(intent)) return;
         console.error('[SilaZvukaHero] Failed to reset flow:', err);
+        showToast('Не удалось сбросить «Мой поток»', 'error');
       } finally {
         setLoading(false);
       }
@@ -299,17 +325,16 @@ export function SilaZvukaHero() {
         const sw = Math.max(1, Math.min(aurora.width - sx, br.width * scaleX));
         const sh = Math.max(1, Math.min(aurora.height - sy, br.height * scaleY));
 
-        // Ambient emerald base matching .app-backdrop-aurora__layer1 + .stream-stage__glow-layer1
-        // so troughs in the WebGL aurora never turn pure black
+        // Ambient mood base matching .app-backdrop-aurora__layer1 so troughs stay smooth in any palette
         const moodRgb =
           getComputedStyle(stageRef.current || document.documentElement)
             .getPropertyValue('--wave-mood-rgb')
             .trim() || '112, 220, 85';
         const grad = ctx.createRadialGradient(w * 0.45, h * 0.4, 4, w * 0.5, h * 0.5, Math.max(w, h) * 0.85);
-        grad.addColorStop(0, `rgba(${moodRgb}, 0.32)`);
+        grad.addColorStop(0, `rgba(${moodRgb}, 0.34)`);
         grad.addColorStop(0.55, `rgba(${moodRgb}, 0.16)`);
-        grad.addColorStop(1, '#0c1810');
-        ctx.fillStyle = '#0c1810';
+        grad.addColorStop(1, 'rgba(10, 10, 16, 0.96)');
+        ctx.fillStyle = '#0a0a10';
         ctx.fillRect(0, 0, w, h);
         ctx.fillStyle = grad;
         ctx.fillRect(0, 0, w, h);

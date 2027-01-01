@@ -3,7 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
 #define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
 
 #define INNER 84
 #define SLOT 2164
@@ -353,7 +357,7 @@ static int g_level_override = 0;
 /* 0 = auto; 1 = force F80 off; 2/4 = force F80 on (upmode hint). */
 static int g_f80_override = 0;
 
-__declspec(dllexport) void dsee_set_level_override(int level)
+EXPORT void dsee_set_level_override(int level)
 {
     if (level == 0) {
         g_level_override = 0;
@@ -366,7 +370,7 @@ __declspec(dllexport) void dsee_set_level_override(int level)
     g_level_override = level;
 }
 
-__declspec(dllexport) void dsee_set_f80_override(int up)
+EXPORT void dsee_set_f80_override(int up)
 {
     if (up == 1 || up == 2 || up == 4)
         g_f80_override = up;

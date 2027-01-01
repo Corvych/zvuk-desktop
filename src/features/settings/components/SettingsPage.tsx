@@ -13,6 +13,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
 import { getCacheLimitMb, setCacheLimitMb } from '../../../api';
 import { ProfileStatistics } from './ProfileStatistics';
+import { isMacOS } from '../../../lib/platform';
 import {
   DEFAULT_MINI_PLAYER_SHORTCUT,
   formatShortcutLabel,
@@ -595,7 +596,7 @@ export function SettingsPage() {
           >
             <h4 style={{ marginBottom: '4px' }}>Качество звука</h4>
             <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '12px' }}>
-              Применяется со следующего трека.
+              При смене качества текущий трек перезапустится с сохранением позиции.
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               {QUALITY_OPTIONS.map((opt) => (
@@ -609,7 +610,7 @@ export function SettingsPage() {
                     if (quality !== q) {
                       setQuality(q);
                       const badge = q === 'flac' ? 'HiFi' : q === 'high' ? 'HQ' : 'SQ';
-                      showToast(`Качество ${badge} применится со следующего трека`, 'info');
+                      showToast(`Качество звука: ${badge}`, 'info');
                     }
                   }}
                 />
@@ -1743,12 +1744,12 @@ function NativeAudioSettingsSection() {
         </span>
       </div>
       <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '12px' }}>
-        Декодирование и вывод звука через Rust (symphonia + WASAPI) с нативным DSP-ядром Sony DSEE HX. Применяется со следующего трека.
+        Декодирование и вывод звука через Rust ({typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent) ? 'symphonia + CoreAudio' : 'symphonia + WASAPI'}) с нативным DSP-ядром Sony DSEE HX. Применяется со следующего трека.
       </p>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
         <ToggleRow
-          label="Использовать нативный движок (Rust + WASAPI)"
+          label={`Использовать нативный движок (Rust + ${typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent) ? 'CoreAudio' : 'WASAPI'})`}
           description="Обходит браузерный плеер для прямой DSP-обработки и вывода повышенной частоты дискретизации"
           checked={useNativeAudio}
           onChange={(v) => {
@@ -1983,7 +1984,10 @@ function MiniPlayerSettingsSection() {
       if (e.shiftKey) parts.push('Shift');
 
       if (parts.length === 0) {
-        showToast('Добавьте модификатор (Ctrl, Alt или Shift)', 'info');
+        showToast(
+          isMacOS ? 'Добавьте модификатор (Cmd, Option или Shift)' : 'Добавьте модификатор (Ctrl, Alt или Shift)',
+          'info'
+        );
         return;
       }
 
@@ -2090,7 +2094,7 @@ function MiniPlayerSettingsSection() {
           </div>
           <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px' }}>
             {isRecording
-              ? 'Нажмите новую комбинацию (например Alt + ~) или Esc для отмены'
+              ? `Нажмите новую комбинацию (например ${formatShortcutLabel(DEFAULT_MINI_PLAYER_SHORTCUT)}) или Esc для отмены`
               : `Текущее: ${formatShortcutLabel(shortcut)}`}
           </div>
         </div>
@@ -2112,7 +2116,7 @@ function MiniPlayerSettingsSection() {
               style={{ padding: '7px 10px', fontSize: '12px' }}
               onClick={async () => {
                 const res = await setShortcut(DEFAULT_MINI_PLAYER_SHORTCUT);
-                if (res.ok) showToast('Сочетание сброшено на Alt + ~', 'info');
+                if (res.ok) showToast(`Сочетание сброшено на ${formatShortcutLabel(DEFAULT_MINI_PLAYER_SHORTCUT)}`, 'info');
               }}
             >
               Сбросить

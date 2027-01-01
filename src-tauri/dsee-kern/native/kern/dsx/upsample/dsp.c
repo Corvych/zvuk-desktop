@@ -11,7 +11,11 @@
 #define DSEE_UP_AVX 0
 #endif
 
+#ifdef _WIN32
 #define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
 
 typedef struct {
     int m, u0, u1, pair;

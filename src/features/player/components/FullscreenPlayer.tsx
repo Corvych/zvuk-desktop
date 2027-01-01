@@ -1080,7 +1080,10 @@ export function FullscreenPlayer() {
                           type="button"
                           className={quality === 'flac' ? 'fullscreen-dropdown-menu__active' : ''}
                           onClick={() => {
-                            setQuality('flac');
+                            if (quality !== 'flac') {
+                              setQuality('flac');
+                              showToast('Качество звука: HiFi', 'info');
+                            }
                             setQualityMenuOpen(false);
                           }}
                         >
@@ -1090,7 +1093,10 @@ export function FullscreenPlayer() {
                           type="button"
                           className={quality === 'high' ? 'fullscreen-dropdown-menu__active' : ''}
                           onClick={() => {
-                            setQuality('high');
+                            if (quality !== 'high') {
+                              setQuality('high');
+                              showToast('Качество звука: HQ', 'info');
+                            }
                             setQualityMenuOpen(false);
                           }}
                         >
@@ -1100,7 +1106,10 @@ export function FullscreenPlayer() {
                           type="button"
                           className={quality === 'mid' ? 'fullscreen-dropdown-menu__active' : ''}
                           onClick={() => {
-                            setQuality('mid');
+                            if (quality !== 'mid') {
+                              setQuality('mid');
+                              showToast('Качество звука: SQ', 'info');
+                            }
                             setQualityMenuOpen(false);
                           }}
                         >

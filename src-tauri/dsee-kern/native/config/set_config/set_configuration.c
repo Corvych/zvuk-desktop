@@ -3,7 +3,11 @@
 
 #include <string.h>
 
+#ifdef _WIN32
 #define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
 
 void config_default_overrides(int *sb, int *head, int *dcr, int *gain, int *offset);
 

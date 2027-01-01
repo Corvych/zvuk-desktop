@@ -224,6 +224,15 @@ pub enum StreamQuality {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamMetadata {
+    pub codec: String,
+    pub bitrate: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LyricsInfo {
     pub lyrics: String,
     pub is_synced: bool,

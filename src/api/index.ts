@@ -65,6 +65,14 @@ export interface StreamInfo {
   channels?: number | null;
 }
 
+export interface StreamMetadata {
+  codec: string;
+  bitrate: number | null;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  channels: number | null;
+}
+
 export interface Album {
   id: number;
   title: string;
@@ -504,9 +512,21 @@ export const getArtistReleases = (id: number, cursor?: string, limit?: number) =
 export const getArtistPopularTracks = (id: number, cursor?: string | null, limit?: number) =>
   invoke<ArtistPopularTracksPage>('get_artist_popular_tracks', { id, cursor, limit });
 
-export const getStreamUrl = (id: number, quality: string) =>
+export const getStreamUrl = (id: number, quality: string, forceRefresh = false) =>
+  invoke<StreamInfo>('get_stream_url', { id, quality, forceRefresh });
 
-  invoke<StreamInfo>('get_stream_url', { id, quality });
+export const prefetchStreamUrl = (id: number, quality: string) => {
+  if (!isTauri()) return Promise.resolve();
+  return invoke<void>('prefetch_stream_url', { id, quality });
+};
+
+export const probeStreamUrl = (url: string) =>
+  invoke<StreamMetadata>('probe_stream_url', { url });
+
+export const logPlaybackDebug = (message: string) => {
+  if (!isTauri()) return;
+  invoke<void>('log_playback_debug', { message }).catch(() => {});
+};
 
 export const getLyrics = (id: number) =>
   invoke<LyricsInfo | null>('get_lyrics', { id });
@@ -780,6 +800,11 @@ export const updateTaskbarPlayback = (
     isLiked,
     canLike,
   }).catch(() => {});
+};
+
+export const setPlaybackPowerAssertion = (active: boolean): Promise<boolean> => {
+  if (!isTauri()) return Promise.resolve(false);
+  return invoke<boolean>('set_playback_power_assertion', { active }).catch(() => false);
 };
 
 export const setWindowTitle = async (title: string): Promise<void> => {

@@ -9,6 +9,7 @@ if (api.isTauri()) {
       user: event.payload,
       isAuthenticated: event.payload !== null,
       isLoading: false,
+      sessionCheckFailed: false,
       error: null,
     });
   });
@@ -20,6 +21,7 @@ interface AuthState {
   isSberIdOpening: boolean;
   isAuthenticated: boolean;
   isGuest: boolean;
+  sessionCheckFailed: boolean;
   showLoginModal: boolean;
   error: string | null;
 
@@ -35,12 +37,13 @@ interface AuthState {
   clearError: () => void;
 }
 
-export const useAuthStore = create<AuthState>((set) => ({
+export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   isLoading: true,
   isSberIdOpening: false,
   isAuthenticated: false,
   isGuest: false,
+  sessionCheckFailed: false,
   showLoginModal: false,
   error: null,
 
@@ -49,16 +52,40 @@ export const useAuthStore = create<AuthState>((set) => ({
   closeLoginModal: () => set({ showLoginModal: false }),
 
   checkAuth: async () => {
-    set({ isLoading: true, error: null });
+    const prevUser = get().user;
+    const wasAuthenticated = get().isAuthenticated && prevUser !== null;
+    set({
+      isLoading: !wasAuthenticated,
+      error: null,
+    });
     try {
       const user = await api.checkAuthStatus();
       set({
         user,
         isAuthenticated: user !== null,
         isLoading: false,
+        sessionCheckFailed: false,
+        error: null,
       });
-    } catch {
-      set({ user: null, isAuthenticated: false, isLoading: false });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (wasAuthenticated) {
+        // Keep active session intact on transient network/VPN check failures
+        set({
+          user: prevUser,
+          isAuthenticated: true,
+          isLoading: false,
+          sessionCheckFailed: false,
+        });
+      } else {
+        set({
+          user: null,
+          isAuthenticated: false,
+          isLoading: false,
+          sessionCheckFailed: true,
+          error: message,
+        });
+      }
     }
   },
 
@@ -70,6 +97,7 @@ export const useAuthStore = create<AuthState>((set) => ({
         user,
         isAuthenticated: true,
         isLoading: false,
+        sessionCheckFailed: false,
         error: null,
       });
     } catch (err) {
@@ -112,7 +140,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     } catch {
       // Ignore logout errors
     }
-    set({ user: null, isAuthenticated: false, error: null });
+    set({ user: null, isAuthenticated: false, sessionCheckFailed: false, error: null });
   },
 
   resetSberIdAndSwitchAccount: async () => {
@@ -121,7 +149,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     } catch {
       // Ignore
     }
-    set({ user: null, isAuthenticated: false, error: null, showLoginModal: false });
+    set({ user: null, isAuthenticated: false, sessionCheckFailed: false, error: null, showLoginModal: false });
     try {
       set({ isSberIdOpening: true });
       await api.openSberIdLogin();

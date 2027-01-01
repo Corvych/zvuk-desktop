@@ -67,7 +67,10 @@ static void heq_i32_to_f32(const int32_t *heq, float *frame, int n_in, int n_out
 /* 1 = HEQ on (default); 0 = dry pass-through (advanced bypass). */
 static int g_heq_enabled = 1;
 
-__declspec(dllexport) void dsee_set_heq_enabled(int enabled)
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+void dsee_set_heq_enabled(int enabled)
 {
     g_heq_enabled = enabled ? 1 : 0;
 }

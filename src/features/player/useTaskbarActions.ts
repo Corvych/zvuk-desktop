@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { getLikedTracks, getPersonalWave, isTauri } from '../../api';
 import { showToast } from '../../components/Toast';
 import { useAuthStore } from '../auth/authStore';
-import { usePlayerStore } from './playerStore';
+import { beginPlayIntent, isPlayIntentCurrent, usePlayerStore } from './playerStore';
 
 export type TaskbarAction = 'play-flow' | 'play-favourites';
 
@@ -12,6 +12,7 @@ let activeRequestId = 0;
 
 async function executeTaskbarAction(action: string) {
   const requestId = ++activeRequestId;
+  const playIntent = beginPlayIntent();
 
   if (action === 'play-flow') {
     const state = usePlayerStore.getState();
@@ -39,7 +40,7 @@ async function executeTaskbarAction(action: string) {
 
     try {
       const tracks = await getPersonalWave(null, 15, opts || undefined, 'AMAZME', null);
-      if (requestId !== activeRequestId) return;
+      if (requestId !== activeRequestId || !isPlayIntentCurrent(playIntent)) return;
       if (tracks && tracks.length > 0) {
         const latest = usePlayerStore.getState();
         if (latest.waveMood?.discovery === 'favorite') {
@@ -73,7 +74,7 @@ async function executeTaskbarAction(action: string) {
 
     try {
       const res = await getLikedTracks(0, 50);
-      if (requestId !== activeRequestId) return;
+      if (requestId !== activeRequestId || !isPlayIntentCurrent(playIntent)) return;
       if (res?.items && res.items.length > 0) {
         usePlayerStore.getState().setQueue(res.items, 0, {
           type: 'favourites',

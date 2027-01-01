@@ -3,8 +3,18 @@ use crate::models::*;
 use crate::token_manager;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+const STREAM_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const MAX_STREAM_LOG_BYTES: u64 = 1_048_576;
+
+#[derive(Clone)]
+struct CachedStreamEntry {
+    info: StreamInfo,
+    fetched_at: std::time::Instant,
+}
 
 const GRAPHQL_URL: &str = "https://zvuk.com/api/v1/graphql";
 const TINY_API_URL: &str = "https://zvuk.com/api/v2/tiny";
@@ -53,6 +63,18 @@ pub fn format_image_url(src: &str, width: u32, _height: u32) -> String {
     } else {
         format!("{}?size={}", base, size_val)
     }
+}
+
+pub(crate) fn unwrap_local_proxy_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.host_str() == Some("127.0.0.1") && parsed.path().starts_with("/s/") {
+        return parsed
+            .query_pairs()
+            .find(|(k, _)| k == "url")
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty());
+    }
+    None
 }
 
 /// Check if an HTTP response was blocked by Zvuk's ServicePipe WAF / anti-bot / VPN geo-blocking.
@@ -193,6 +215,11 @@ pub struct ZvukApiClient {
     http: reqwest::Client,
     token: Arc<RwLock<Option<String>>>,
     session: Arc<RwLock<Option<AuthSession>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    stream_cache: Arc<RwLock<HashMap<(i64, String), CachedStreamEntry>>>,
+    key_cache: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+    #[cfg(target_os = "macos")]
+    audio_proxy: crate::audio_proxy::AudioProxy,
 }
 
 impl ZvukApiClient {
@@ -200,14 +227,30 @@ impl ZvukApiClient {
         let http = reqwest::Client::builder()
             .user_agent(APP_USER_AGENT)
             .cookie_store(true)
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
             .build()
             .expect("Failed to create HTTP client");
+
+        #[cfg(target_os = "macos")]
+        let audio_proxy = crate::audio_proxy::AudioProxy::new(http.clone());
 
         Self {
             http,
             token: Arc::new(RwLock::new(None)),
             session: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            stream_cache: Arc::new(RwLock::new(HashMap::new())),
+            key_cache: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(target_os = "macos")]
+            audio_proxy,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn start_audio_proxy(&self) {
+        self.audio_proxy.start();
     }
 
     /// Set the full authentication session.
@@ -243,6 +286,8 @@ impl ZvukApiClient {
         *guard = None;
         let mut s_guard = self.session.write().await;
         *s_guard = None;
+        self.stream_cache.write().await.clear();
+        self.key_cache.write().await.clear();
     }
 
     /// Check if we have an active token set.
@@ -253,15 +298,33 @@ impl ZvukApiClient {
 
     /// Refreshes the authentication session using the Zvuk cookieAPI endpoint.
     pub async fn refresh_session(&self) -> Result<AuthSession, AppError> {
+        self.refresh_session_for_token(None).await
+    }
+
+    /// Serialized session refresh; skips duplicate network refresh if another task
+    /// already replaced `failed_access_token` while waiting on `refresh_lock`.
+    pub async fn refresh_session_for_token(
+        &self,
+        failed_access_token: Option<&str>,
+    ) -> Result<AuthSession, AppError> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+
         let current_session = {
             let guard = self.session.read().await;
             guard.clone()
         };
 
         let session = current_session.ok_or(AppError::Unauthorized)?;
-        let rt = session.refresh_token.as_deref().unwrap_or("");
+        if let Some(failed) = failed_access_token {
+            if !session.access_token.is_empty() && session.access_token != failed {
+                return Ok(session);
+            }
+        }
+
+        let rt = session.refresh_token.as_deref().unwrap_or("").trim();
         if rt.is_empty() {
             log::warn!("[Zvuk API] Cannot refresh session: no refresh_token available");
+            Self::stream_debug_log("[Auth] Refresh skipped: no refresh_token stored");
             return Err(AppError::Unauthorized);
         }
 
@@ -307,51 +370,61 @@ impl ZvukApiClient {
         let body_text = res.text().await.unwrap_or_default();
 
         if is_vpn_or_waf_blocked(status, &body_text) {
+            Self::stream_debug_log(&format!("[Auth] Refresh blocked by WAF/VPN (status={})", status));
             return Err(AppError::VpnBlocked);
         }
 
         if !status.is_success() {
             log::warn!("[Zvuk API] Refresh failed with status: {}", status);
-            return Err(AppError::Unauthorized);
+            Self::stream_debug_log(&format!("[Auth] cookieAPI failed with status={}", status));
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(AppError::Unauthorized);
+            }
+            return Err(AppError::Api {
+                status: status.as_u16(),
+                message: format!("Token refresh failed with status {}", status),
+            });
         }
 
         let json: Value = match serde_json::from_str(&body_text) {
             Ok(j) => j,
             Err(e) => {
-                log::warn!("[Zvuk API] Failed to parse cookieAPI response (WAF?): {}", e);
-                return Err(AppError::Unauthorized);
+                log::warn!("[Zvuk API] Failed to parse cookieAPI response: {}", e);
+                Self::stream_debug_log(&format!("[Auth] Failed to parse cookieAPI JSON: {}", e));
+                return Err(AppError::Internal(format!(
+                    "Invalid cookieAPI response: {}",
+                    e
+                )));
             }
         };
 
-        let new_access_token = json
-            .get("auth")
-            .or_else(|| json.get("access_token"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Internal("No auth token returned by cookieAPI".into()))?
-            .to_string();
+        let non_empty_field = |key: &str| {
+            json.get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
 
-        let new_refresh_token = json
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or(session.refresh_token);
+        let new_access_token = non_empty_field("auth")
+            .or_else(|| non_empty_field("access_token"))
+            .or_else(|| non_empty_field("token"))
+            .ok_or_else(|| {
+                let keys: Vec<&str> = json
+                    .as_object()
+                    .map(|obj| obj.keys().map(|k| k.as_str()).collect())
+                    .unwrap_or_default();
+                Self::stream_debug_log(&format!(
+                    "[Auth] cookieAPI response missing access token (keys={:?})",
+                    keys
+                ));
+                AppError::Internal("No auth token returned by cookieAPI".into())
+            })?;
 
-        let new_device_id = json
-            .get("device_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or(session.device_id);
-
-        let new_at = json
-            .get("AT")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let new_rt = json
-            .get("RT")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or(session.rt);
+        let new_refresh_token = non_empty_field("refresh_token").or(session.refresh_token);
+        let new_device_id = non_empty_field("device_id").or(session.device_id);
+        let new_at = non_empty_field("AT").or(session.at);
+        let new_rt = non_empty_field("RT").or(session.rt);
 
         let new_session = AuthSession {
             access_token: new_access_token.clone(),
@@ -362,7 +435,12 @@ impl ZvukApiClient {
         };
 
         self.set_session(new_session.clone()).await;
-        let _ = token_manager::store_session(&new_session);
+        if let Err(e) = token_manager::store_session(&new_session) {
+            log::error!("[Zvuk API] Failed to persist refreshed session: {}", e);
+            Self::stream_debug_log(&format!("[Auth] Failed to persist refreshed session: {}", e));
+        } else {
+            Self::stream_debug_log("[Auth] Token refreshed and persisted successfully");
+        }
 
         log::info!(
             "[Zvuk API] Token refreshed successfully: {}...",
@@ -471,6 +549,10 @@ impl ZvukApiClient {
         operation_name: Option<&str>,
     ) -> Result<Value, AppError> {
         let headers = self.auth_headers().await?;
+        let used_token = headers
+            .get("x-auth-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         let mut payload = serde_json::json!({
             "query": query,
             "variables": variables,
@@ -490,21 +572,29 @@ impl ZvukApiClient {
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             log::warn!("[GraphQL] 401 Unauthorized for query. Attempting silent session refresh...");
-            if self.refresh_session().await.is_ok() {
-                let retry_headers = self.auth_headers().await?;
-                let retry_res = self
-                    .http
-                    .post(GRAPHQL_URL)
-                    .headers(retry_headers)
-                    .json(&payload)
-                    .send()
-                    .await?;
-                if retry_res.status().is_success() {
+            match self.refresh_session_for_token(used_token.as_deref()).await {
+                Ok(_) => {
+                    let retry_headers = self.auth_headers().await?;
+                    let retry_res = self
+                        .http
+                        .post(GRAPHQL_URL)
+                        .headers(retry_headers)
+                        .json(&payload)
+                        .send()
+                        .await?;
+                    let retry_status = retry_res.status();
                     let body_text = retry_res.text().await.unwrap_or_default();
-                    let json: Value = serde_json::from_str(&body_text)?;
-                    let data = json.get("data").cloned().unwrap_or(Value::Null);
-                    return Ok(data);
+                    if is_vpn_or_waf_blocked(retry_status, &body_text) {
+                        return Err(AppError::VpnBlocked);
+                    }
+                    if retry_status.is_success() {
+                        let json: Value = serde_json::from_str(&body_text)?;
+                        let data = json.get("data").cloned().unwrap_or(Value::Null);
+                        return Ok(data);
+                    }
                 }
+                Err(AppError::VpnBlocked) => return Err(AppError::VpnBlocked),
+                Err(_) => {}
             }
             return Err(AppError::Unauthorized);
         }
@@ -526,6 +616,7 @@ impl ZvukApiClient {
             if !errors.is_empty() {
                 println!("[GraphQL Errors] {:?}", errors);
                 log::warn!("[GraphQL Errors] {:?}", errors);
+                Self::stream_debug_log(&format!("[GraphQL Errors] op={:?}: {:?}", operation_name, errors));
             }
         }
 
@@ -679,15 +770,41 @@ impl ZvukApiClient {
 
     // ─── Audio Stream ───────────────────────────────────────────────────
 
-    fn stream_debug_log(msg: &str) {
+    fn append_rotating_log_line(log_path: &std::path::Path, msg: &str, max_bytes: u64) {
+        if let Ok(meta) = std::fs::metadata(log_path) {
+            if meta.len() >= max_bytes {
+                let mut rotated_os = log_path.as_os_str().to_os_string();
+                rotated_os.push(".1");
+                let rotated_path = std::path::PathBuf::from(rotated_os);
+                let _ = std::fs::rename(log_path, rotated_path);
+            }
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("stream_debug.log")
+            .open(log_path)
         {
             use std::io::Write;
             let _ = writeln!(f, "[STREAM_DEBUG] {}", msg);
         }
+    }
+
+    pub fn stream_debug_log(msg: &str) {
+        #[cfg(target_os = "macos")]
+        let log_path = std::env::var_os("HOME")
+            .map(|h| {
+                let dir = std::path::PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("com.corvych.zvuk-desktop");
+                let _ = std::fs::create_dir_all(&dir);
+                dir.join("stream_debug.log")
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("stream_debug.log"));
+        #[cfg(not(target_os = "macos"))]
+        let log_path = std::path::PathBuf::from("stream_debug.log");
+
+        Self::append_rotating_log_line(&log_path, msg, MAX_STREAM_LOG_BYTES);
         log::info!("[STREAM_DEBUG] {}", msg);
     }
 
@@ -704,10 +821,10 @@ impl ZvukApiClient {
         let mut bit_depth: Option<u8> = None;
         let mut channels: Option<u8> = None;
 
-        // Probe first 4096 bytes with a quick 2.5-second timeout
+        // Probe first 4096 bytes with a fast 1.2-second timeout
         let client = &self.http;
         let probe_res = tokio::time::timeout(
-            std::time::Duration::from_millis(2500),
+            std::time::Duration::from_millis(1200),
             client
                 .get(url)
                 .header(USER_AGENT, APP_USER_AGENT)
@@ -725,11 +842,11 @@ impl ZvukApiClient {
                 Self::stream_debug_log(&format!("probe HTTP error: {}", e));
             }
             Err(_) => {
-                Self::stream_debug_log("probe timed out (2500ms)");
+                Self::stream_debug_log("probe timed out (1200ms)");
             }
         }
 
-        if let Ok(Ok(resp)) = probe_res {
+        if let Ok(Ok(mut resp)) = probe_res {
             let total_size_from_range = resp
                 .headers()
                 .get("Content-Range")
@@ -738,7 +855,20 @@ impl ZvukApiClient {
                 .and_then(|len_str| len_str.parse::<u64>().ok())
                 .or_else(|| resp.content_length());
 
-            if let Ok(bytes) = resp.bytes().await {
+            let mut bytes = Vec::with_capacity(8192);
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                let remaining = 65536usize.saturating_sub(bytes.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = std::cmp::min(remaining, chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                if bytes.len() >= 65536 {
+                    break;
+                }
+            }
+
+            if !bytes.is_empty() {
                 Self::stream_debug_log(&format!(
                     "probe received {} bytes, first 16 bytes: {:02X?}",
                     bytes.len(),
@@ -968,9 +1098,36 @@ impl ZvukApiClient {
         (codec, bitrate, sample_rate, bit_depth, channels)
     }
 
-    /// Resolves stream URL for playback via official GraphQL getStream.
+    /// Resolves stream URL for playback via official GraphQL getStream (with short-TTL cache).
+    #[allow(dead_code)]
     pub async fn get_stream_url(&self, id: i64, quality: &str) -> Result<StreamInfo, AppError> {
+        self.get_stream_url_with_refresh(id, quality, false).await
+    }
+
+    pub async fn prefetch_stream_url(&self, id: i64, quality: &str) -> Result<StreamInfo, AppError> {
+        self.get_stream_url_with_refresh(id, quality, false).await
+    }
+
+    pub async fn get_stream_url_with_refresh(
+        &self,
+        id: i64,
+        quality: &str,
+        force_refresh: bool,
+    ) -> Result<StreamInfo, AppError> {
         let q_lower = quality.to_lowercase();
+        let cache_key = (id, q_lower.clone());
+
+        if force_refresh {
+            self.stream_cache.write().await.remove(&cache_key);
+        } else {
+            let guard = self.stream_cache.read().await;
+            if let Some(entry) = guard.get(&cache_key) {
+                if entry.fetched_at.elapsed() < STREAM_CACHE_TTL {
+                    return Ok(entry.info.clone());
+                }
+            }
+        }
+
         Self::stream_debug_log(&format!("get_stream_url called: id={}, quality={}", id, quality));
 
         // Query official GraphQL getStream directly
@@ -1031,66 +1188,87 @@ impl ZvukApiClient {
                 .and_then(|v3| v3.get("hls"))
                 .and_then(|h| h.as_str());
 
-            let high_or_mid = stream_obj
+            let high_url = stream_obj
                 .and_then(|s| s.get("high"))
                 .and_then(|h| h.as_str())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    stream_obj
-                        .and_then(|s| s.get("mid"))
-                        .and_then(|m| m.as_str())
-                        .filter(|s| !s.is_empty())
-                });
+                .filter(|s| !s.is_empty());
+            let mid_url = stream_obj
+                .and_then(|s| s.get("mid"))
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.is_empty());
 
-            let url_candidate = if q_lower == "flac" && hls_candidate.is_some() {
-                hls_candidate
+            let picked = if q_lower == "flac" && hls_candidate.is_some() {
+                hls_candidate.map(|u| (u, StreamQuality::Flac, "FLAC".to_string(), None, Some(44100), Some(16), Some(2), true))
             } else if q_lower == "high" || q_lower == "flac" {
-                high_or_mid
+                high_url
+                    .map(|u| (u, StreamQuality::High, "MP3".to_string(), Some(320), Some(44100), Some(16), Some(2), false))
+                    .or_else(|| mid_url.map(|u| (u, StreamQuality::Mid, "MP3".to_string(), Some(128), Some(44100), Some(16), Some(2), false)))
             } else {
-                stream_obj
-                    .and_then(|s| s.get("mid"))
-                    .and_then(|m| m.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        stream_obj
-                            .and_then(|s| s.get("high"))
-                            .and_then(|h| h.as_str())
-                            .filter(|s| !s.is_empty())
-                    })
+                mid_url
+                    .map(|u| (u, StreamQuality::Mid, "MP3".to_string(), Some(128), Some(44100), Some(16), Some(2), false))
+                    .or_else(|| high_url.map(|u| (u, StreamQuality::High, "MP3".to_string(), Some(320), Some(44100), Some(16), Some(2), false)))
             };
 
-            if let Some(url) = url_candidate {
+            if let Some((url, mut effective_quality, mut codec, mut bitrate, mut sample_rate, mut bit_depth, mut channels, is_flac_hls)) = picked {
                 let mut resolved_url = url;
-                let (mut codec, mut bitrate, mut sample_rate, mut bit_depth, mut channels) =
-                    self.probe_stream_metadata(resolved_url).await;
 
-                // When HiFi HLS falls back to sliced AAC (no lossless available),
-                // prefer the direct High (or Mid) MP3 stream so DSEE HX receives MP3.
-                if q_lower == "flac"
-                    && hls_candidate == Some(url)
-                    && codec.eq_ignore_ascii_case("AAC")
-                {
-                    if let Some(fb_url) = high_or_mid {
-                        Self::stream_debug_log(&format!(
-                            "HLS stream returned AAC (no HiFi), falling back to High/Mid stream: {}",
-                            fb_url
-                        ));
-                        resolved_url = fb_url;
-                        (codec, bitrate, sample_rate, bit_depth, channels) =
-                            self.probe_stream_metadata(resolved_url).await;
+                // Only probe HLS manifests up front to detect sliced AAC fallback when HiFi isn't available;
+                // direct MP3 streams return immediately without blocking playback on CDN probing.
+                if is_flac_hls {
+                    let (probed_codec, probed_bitrate, probed_sr, probed_bd, probed_ch) =
+                        self.probe_stream_metadata(resolved_url).await;
+
+                    if probed_codec.eq_ignore_ascii_case("AAC") {
+                        if let Some((fb_url, fb_quality, fb_bitrate)) = high_url
+                            .map(|u| (u, StreamQuality::High, 320))
+                            .or_else(|| mid_url.map(|u| (u, StreamQuality::Mid, 128)))
+                        {
+                            Self::stream_debug_log(&format!(
+                                "HLS stream returned AAC (no HiFi), falling back to High/Mid stream: {}",
+                                fb_url
+                            ));
+                            resolved_url = fb_url;
+                            effective_quality = fb_quality;
+                            codec = "MP3".to_string();
+                            bitrate = Some(fb_bitrate);
+                            sample_rate = Some(44100);
+                            bit_depth = Some(16);
+                            channels = Some(2);
+                        } else {
+                            effective_quality = if probed_bitrate.unwrap_or(0) >= 320 {
+                                StreamQuality::High
+                            } else {
+                                StreamQuality::Mid
+                            };
+                            codec = probed_codec;
+                            bitrate = probed_bitrate;
+                            sample_rate = probed_sr;
+                            bit_depth = probed_bd;
+                            channels = probed_ch;
+                        }
+                    } else if probed_codec == "FLAC" || probed_bitrate.is_some() {
+                        effective_quality = if probed_codec == "FLAC" {
+                            StreamQuality::Flac
+                        } else if probed_bitrate.unwrap_or(0) >= 320 {
+                            StreamQuality::High
+                        } else {
+                            StreamQuality::Mid
+                        };
+                        codec = probed_codec;
+                        bitrate = probed_bitrate;
+                        sample_rate = probed_sr;
+                        bit_depth = probed_bd;
+                        channels = probed_ch;
                     }
                 }
 
-                let effective_quality = if codec == "FLAC" {
-                    StreamQuality::Flac
-                } else if bitrate.unwrap_or(0) >= 320 {
-                    StreamQuality::High
-                } else {
-                    StreamQuality::Mid
-                };
+                #[cfg(target_os = "macos")]
+                let final_url = self.audio_proxy.register_and_wrap_url(resolved_url).await;
+                #[cfg(not(target_os = "macos"))]
+                let final_url = resolved_url.to_string();
 
-                return Ok(StreamInfo {
-                    url: resolved_url.to_string(),
+                let info = StreamInfo {
+                    url: final_url,
                     quality: effective_quality,
                     codec,
                     bitrate,
@@ -1099,14 +1277,51 @@ impl ZvukApiClient {
                     sample_rate,
                     bit_depth,
                     channels,
-                });
+                };
+                {
+                    let mut cache = self.stream_cache.write().await;
+                    if cache.len() >= 256 {
+                        cache.retain(|_, v| v.fetched_at.elapsed() < STREAM_CACHE_TTL);
+                        if cache.len() >= 256 {
+                            cache.clear();
+                        }
+                    }
+                    cache.insert(
+                        cache_key,
+                        CachedStreamEntry {
+                            info: info.clone(),
+                            fetched_at: std::time::Instant::now(),
+                        },
+                    );
+                }
+                return Ok(info);
             }
         }
+
+        Self::stream_debug_log(&format!(
+            "get_stream_url missing stream for id={}, quality={}, data={}",
+            id,
+            quality,
+            serde_json::to_string(&data).unwrap_or_default()
+        ));
 
         Err(AppError::NotFound(format!(
             "Аудиопоток для трека {} недоступен",
             id
         )))
+    }
+
+    pub async fn probe_stream_url(&self, url: &str) -> crate::models::StreamMetadata {
+        let target_url = unwrap_local_proxy_url(url).unwrap_or_else(|| url.to_string());
+        let (codec, bitrate, sample_rate, bit_depth, channels) =
+            self.probe_stream_metadata(&target_url).await;
+        crate::models::StreamMetadata {
+            codec,
+            bitrate,
+            sample_rate,
+            bit_depth,
+            channels,
+        }
     }
 
     const ZVUK_CIPHER_MASTER_KEY: &'static [u8] = b"T4vNqK8sR2pHcZ6mL9xWjD3yF7gBqA1t";
@@ -1170,6 +1385,13 @@ impl ZvukApiClient {
 
     /// Fetches and decrypts the 16-byte AES-128 decryption key for HLS streams via authenticated backend.
     pub async fn fetch_audio_key(&self, url: &str, encrypted_key: Option<&str>) -> Result<Vec<u8>, AppError> {
+        if encrypted_key.map(|s| s.trim().is_empty()).unwrap_or(true) {
+            let guard = self.key_cache.read().await;
+            if let Some(cached) = guard.get(url) {
+                return Ok(cached.clone());
+            }
+        }
+
         let salt = match encrypted_key {
             Some(s) if !s.trim().is_empty() => s.to_string(),
             _ => Self::generate_key_salt(),
@@ -1178,12 +1400,31 @@ impl ZvukApiClient {
         Self::stream_debug_log(&format!("fetch_audio_key: requesting key from {} with salt={}", url, salt));
         
         let mut headers = self.auth_headers().await?;
+        let used_token = headers
+            .get("x-auth-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
         if let Ok(hv) = HeaderValue::from_str(&salt) {
             headers.insert("X-Encrypted-Key", hv);
         }
 
         Self::stream_debug_log(&format!("fetch_audio_key: target URL {}", url));
-        let res = self.http.get(url).headers(headers).send().await?;
+        let mut res = self.http.get(url).headers(headers).send().await?;
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            Self::stream_debug_log("fetch_audio_key: 401 Unauthorized, attempting silent refresh...");
+            if self
+                .refresh_session_for_token(used_token.as_deref())
+                .await
+                .is_ok()
+            {
+                let mut retry_headers = self.auth_headers().await?;
+                if let Ok(hv) = HeaderValue::from_str(&salt) {
+                    retry_headers.insert("X-Encrypted-Key", hv);
+                }
+                res = self.http.get(url).headers(retry_headers).send().await?;
+            }
+        }
+
         let status = res.status();
         Self::stream_debug_log(&format!("fetch_audio_key: HTTP status {}", status));
         if status.is_success() {
@@ -1195,6 +1436,13 @@ impl ZvukApiClient {
                 "fetch_audio_key: successfully decrypted 16-byte key: {:02X?}",
                 decrypted_key.as_slice()
             ));
+            if decrypted_key.len() == 16 && encrypted_key.map(|s| s.trim().is_empty()).unwrap_or(true) {
+                let mut cache = self.key_cache.write().await;
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(url.to_string(), decrypted_key.clone());
+            }
             Ok(decrypted_key)
         } else {
             let body = res.text().await.unwrap_or_default();
@@ -3414,7 +3662,7 @@ fragment PlayerTrackData on Track {
         "#;
         self.graphql_op(
             gql,
-            serde_json::json!({ "id": track_id.to_string(), "type": "TRACK" }),
+            serde_json::json!({ "id": track_id.to_string(), "type": "track" }),
             Some("addHiddenItem"),
         )
         .await?;
@@ -3431,7 +3679,7 @@ fragment PlayerTrackData on Track {
         "#;
         self.graphql_op(
             gql,
-            serde_json::json!({ "id": track_id.to_string(), "type": "TRACK" }),
+            serde_json::json!({ "id": track_id.to_string(), "type": "track" }),
             Some("removeHiddenItem"),
         )
         .await?;
@@ -3448,7 +3696,7 @@ fragment PlayerTrackData on Track {
         "#;
         self.graphql_op(
             gql,
-            serde_json::json!({ "id": artist_id.to_string(), "type": "ARTIST" }),
+            serde_json::json!({ "id": artist_id.to_string(), "type": "artist" }),
             Some("addHiddenItem"),
         )
         .await?;
@@ -3465,7 +3713,7 @@ fragment PlayerTrackData on Track {
         "#;
         self.graphql_op(
             gql,
-            serde_json::json!({ "id": artist_id.to_string(), "type": "ARTIST" }),
+            serde_json::json!({ "id": artist_id.to_string(), "type": "artist" }),
             Some("removeHiddenItem"),
         )
         .await?;
@@ -5597,6 +5845,54 @@ mod tests {
             .expect("resolve redirect failed");
         println!("Resolved redirect to: {}", target);
         assert!(target.contains("zvuk.com/track/66595872"));
+    }
+
+    #[test]
+    fn test_append_rotating_log_rotates_past_limit() {
+        let dir = std::env::temp_dir().join(format!("zvuk_log_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("stream_debug.log");
+        let rotated_path = dir.join("stream_debug.log.1");
+
+        ZvukApiClient::append_rotating_log_line(&log_path, "first_entry_1234567890", 30);
+        assert!(log_path.exists());
+        assert!(!rotated_path.exists());
+
+        ZvukApiClient::append_rotating_log_line(&log_path, "second_entry_after_rotation", 30);
+        assert!(rotated_path.exists());
+        let active = std::fs::read_to_string(&log_path).unwrap();
+        let rotated = std::fs::read_to_string(&rotated_path).unwrap();
+        assert!(rotated.contains("first_entry_1234567890"));
+        assert!(active.contains("second_entry_after_rotation"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_stream_cache_ttl_and_clear_token() {
+        let client = ZvukApiClient::new();
+        client.stream_cache.write().await.insert(
+            (42, "flac".to_string()),
+            CachedStreamEntry {
+                info: StreamInfo {
+                    url: "https://cdn.example.com/42.m3u8".to_string(),
+                    quality: StreamQuality::Flac,
+                    codec: "FLAC".to_string(),
+                    bitrate: Some(900),
+                    is_drm: false,
+                    license_url: None,
+                    sample_rate: Some(44100),
+                    bit_depth: Some(16),
+                    channels: Some(2),
+                },
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+        let cached = client.get_stream_url(42, "flac").await.unwrap();
+        assert_eq!(cached.url, "https://cdn.example.com/42.m3u8");
+        client.clear_token().await;
+        assert!(client.stream_cache.read().await.is_empty());
     }
 }
 

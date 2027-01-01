@@ -248,11 +248,12 @@ export default function App() {
 }
 
 function MainApp() {
-  const { isLoading, isAuthenticated, isGuest, showLoginModal, checkAuth, closeLoginModal } = useAuthStore();
+  const { isLoading, isAuthenticated, isGuest, sessionCheckFailed, showLoginModal, checkAuth, closeLoginModal } = useAuthStore();
   const [showSplash, setShowSplash] = useState(true);
   const [isAppRevealed, setIsAppRevealed] = useState(false);
   const [isBackgroundMode, setIsBackgroundMode] = useState(false);
   const [splashKey, setSplashKey] = useState(0);
+  const lastAutoRetryRef = useRef(0);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -287,6 +288,24 @@ function MainApp() {
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
+
+  useEffect(() => {
+    if (!sessionCheckFailed || isAuthenticated) return;
+
+    const retryIfAllowed = () => {
+      const now = Date.now();
+      if (now - lastAutoRetryRef.current < 4000) return;
+      lastAutoRetryRef.current = now;
+      checkAuth();
+    };
+
+    window.addEventListener('online', retryIfAllowed);
+    window.addEventListener('focus', retryIfAllowed);
+    return () => {
+      window.removeEventListener('online', retryIfAllowed);
+      window.removeEventListener('focus', retryIfAllowed);
+    };
+  }, [sessionCheckFailed, isAuthenticated, checkAuth]);
 
   useEffect(() => {
     return initWindowFreezeListeners();

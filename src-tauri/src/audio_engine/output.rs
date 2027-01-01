@@ -3,10 +3,17 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Once};
+#[cfg(not(windows))]
+use std::sync::Mutex;
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Once;
 use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 
 static DEVICE_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static WATCHER_INIT: Once = Once::new();
 
 #[cfg(windows)]
@@ -114,8 +121,10 @@ pub const FADE_OUT: u8 = 2;
 
 pub struct OutputShared {
     pub volume_bits: AtomicU32,
+    pub fade_gain_bits: AtomicU32,
     pub muted: AtomicBool,
     pub paused: AtomicBool,
+    pub telemetry_active: AtomicBool,
     pub eof_pushed: AtomicBool,
     pub playback_ended: AtomicBool,
     pub frames_played: AtomicU64,
@@ -136,8 +145,10 @@ impl OutputShared {
     pub fn new(volume: f32, muted: bool) -> Arc<Self> {
         Arc::new(Self {
             volume_bits: AtomicU32::new(volume.to_bits()),
+            fade_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(muted),
             paused: AtomicBool::new(false),
+            telemetry_active: AtomicBool::new(true),
             eof_pushed: AtomicBool::new(false),
             playback_ended: AtomicBool::new(false),
             frames_played: AtomicU64::new(0),
@@ -284,6 +295,10 @@ pub struct AudioOutput {
     producer: HeapProd<f32>,
     device_epoch: u64,
     stream_error: Arc<AtomicBool>,
+    #[cfg(not(windows))]
+    initial_device_name: Option<String>,
+    #[cfg(not(windows))]
+    last_device_check: Mutex<Instant>,
 }
 
 impl AudioOutput {
@@ -312,6 +327,9 @@ impl AudioOutput {
         let device = host
             .default_output_device()
             .ok_or_else(|| "No default audio output device found".to_string())?;
+
+        #[cfg(not(windows))]
+        let initial_device_name = device.name().ok();
 
         let default_cfg = device
             .default_output_config()
@@ -378,12 +396,32 @@ impl AudioOutput {
             producer,
             device_epoch,
             stream_error,
+            #[cfg(not(windows))]
+            initial_device_name,
+            #[cfg(not(windows))]
+            last_device_check: Mutex::new(Instant::now()),
         })
     }
 
     pub fn device_changed(&self) -> bool {
-        DEVICE_EPOCH.load(Ordering::SeqCst) != self.device_epoch
+        if DEVICE_EPOCH.load(Ordering::SeqCst) != self.device_epoch
             || self.stream_error.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        #[cfg(not(windows))]
+        if let Ok(mut last) = self.last_device_check.try_lock() {
+            if last.elapsed() >= Duration::from_millis(500) {
+                *last = Instant::now();
+                let current_name = cpal::default_host()
+                    .default_output_device()
+                    .and_then(|d| d.name().ok());
+                if current_name != self.initial_device_name {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn available_space(&self) -> usize {
@@ -409,10 +447,11 @@ fn fill_audio_callback(
         return;
     }
 
+    let fade_gain = f32::from_bits(shared.fade_gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
     let vol = if shared.muted.load(Ordering::Relaxed) {
         0.0
     } else {
-        f32::from_bits(shared.volume_bits.load(Ordering::Relaxed))
+        f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)) * fade_gain
     };
 
     let fade_mode = shared.fade_mode.load(Ordering::Acquire);

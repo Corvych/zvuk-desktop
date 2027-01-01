@@ -16,12 +16,16 @@ fn main() {
     if compiler.is_like_msvc() {
         build.std("c11").opt_level(2);
     } else {
+        let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
         build
             .std("c11")
             .flag_if_supported("-ffp-contract=off")
-            .flag_if_supported("-mavx")
-            .flag_if_supported("-mfma")
             .opt_level(3);
+        if target_arch == "x86_64" || target_arch == "x86" {
+            build
+                .flag_if_supported("-mavx")
+                .flag_if_supported("-mfma");
+        }
     }
 
     build

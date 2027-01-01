@@ -1,5 +1,6 @@
 // Dual-deck HTMLAudioElement and Web Audio API Analyser/GainNode singleton
 // Supports smooth equal-power crossfades and shared FFT sampling for visualizations.
+import { isMacOS } from '../../lib/platform';
 import { useNativeAudioSettingsStore } from '../settings/nativeAudioSettingsStore';
 
 export type DeckId = 0 | 1;
@@ -19,8 +20,13 @@ let masterVolume = 1;
 
 function createDeckAudio(): HTMLAudioElement {
   const audio = new Audio();
-  // Enable cross-origin so Web Audio Analyser can read frequency data
-  audio.crossOrigin = 'anonymous';
+  // On macOS WKWebView, routing <audio> through WebAudio createMediaElementSource + crossOrigin
+  // can output silence after sleep, device changes, or source reloads. Native AVFoundation playback
+  // handles volume, crossfades, and device switches directly via HTMLAudioElement.volume.
+  if (!isMacOS) {
+    // Enable cross-origin so Web Audio Analyser can read frequency data
+    audio.crossOrigin = 'anonymous';
+  }
   // Use metadata preload to avoid aggressive in-memory over-buffering
   audio.preload = 'metadata';
   return audio;
@@ -48,7 +54,9 @@ export function clearAudioSource(audio: HTMLAudioElement) {
   try {
     audio.pause();
     audio.removeAttribute('src');
-    audio.src = '';
+    while (audio.firstChild) {
+      audio.removeChild(audio.firstChild);
+    }
     audio.load();
   } catch (err) {
     console.warn('[AudioService] Failed to clear audio source:', err);
@@ -56,6 +64,10 @@ export function clearAudioSource(audio: HTMLAudioElement) {
 }
 
 export function setupAudioContext(audio?: HTMLAudioElement): AnalyserNode | null {
+  if (isMacOS) {
+    return null;
+  }
+
   try {
     const AudioCtx =
       window.AudioContext ||
@@ -187,8 +199,20 @@ export function sampleByteFrequencyData(outArray: Uint8Array): boolean {
   return true;
 }
 
+let gestureResumeInstalled = false;
+
+export function installAudioGestureResume() {
+  if (gestureResumeInstalled || typeof window === 'undefined') return;
+  gestureResumeInstalled = true;
+  const resumeOnGesture = () => {
+    resumeAudioContext();
+  };
+  window.addEventListener('pointerdown', resumeOnGesture, { capture: true, passive: true });
+  window.addEventListener('keydown', resumeOnGesture, { capture: true, passive: true });
+}
+
 export function resumeAudioContext() {
-  if (audioContext && audioContext.state === 'suspended') {
+  if (audioContext && audioContext.state !== 'running') {
     audioContext.resume().catch(() => {});
   }
 }

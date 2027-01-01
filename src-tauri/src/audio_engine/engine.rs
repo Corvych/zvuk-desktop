@@ -275,6 +275,7 @@ impl NativeAudioEngine {
     }
 
     pub fn preload(&self, url: String, quality: String, api_client: ZvukApiClient) {
+        let url = crate::api_client::unwrap_local_proxy_url(&url).unwrap_or(url);
         let (gen, gen_arc, new_shared, gate, rx) = {
             let mut workers = self.workers.lock().unwrap();
             if let Some(existing) = workers.preloaded.as_ref() {
@@ -376,6 +377,7 @@ impl NativeAudioEngine {
         crossfade_secs: Option<f64>,
         api_client: ZvukApiClient,
     ) {
+        let url = crate::api_client::unwrap_local_proxy_url(&url).unwrap_or(url);
         let promoted_or_spawn = {
             let mut workers = self.workers.lock().unwrap();
             workers.next_gen += 1;
@@ -515,25 +517,14 @@ impl NativeAudioEngine {
 
 fn dsee_log(msg: &str) {
     log::info!("[DSEE_HX] {msg}");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("stream_debug.log")
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "[DSEE_HX] {msg}");
-    }
+    crate::api_client::ZvukApiClient::stream_debug_log(&format!("[DSEE_HX] {msg}"));
 }
 
 fn emit_error(app_arc: &Arc<Mutex<Option<AppHandle>>>, message: String) {
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("stream_debug.log")
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "[NativeAudioEngine] ERROR: {}", message);
-    }
+    crate::api_client::ZvukApiClient::stream_debug_log(&format!(
+        "[NativeAudioEngine] ERROR: {}",
+        message
+    ));
     if let Some(app) = app_arc.lock().unwrap().as_ref() {
         let _ = app.emit("native-audio-error", serde_json::json!({ "message": message }));
     }

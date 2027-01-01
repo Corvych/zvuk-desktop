@@ -20,7 +20,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", features = ["json", "cookies", "rustls-tls"] }
 tokio = { version = "1", features = ["full"] }
-keyring = { version = "3", features = ["windows-native"] }
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
@@ -41,7 +40,11 @@ aes = "0.8"
 cbc = "0.1"
 ringbuf = "0.4"
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = "3"
+
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 tauri-winrt-notification = "0.8"
 windows-core = "0.61"
 

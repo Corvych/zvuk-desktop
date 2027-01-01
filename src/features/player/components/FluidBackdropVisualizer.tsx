@@ -59,20 +59,21 @@ void main() {
 
   float warp = flow + wave1 + wave2 + wave3 + wave4;
 
-  // Fluid fabric folds (multi-layer organic silk curtains)
-  float fold1 = pow(cos(warp * 4.6 - t * 0.42) * 0.5 + 0.5, 2.2);
-  float fold2 = pow(sin((warp - 0.35) * 7.2 + t * 0.52) * 0.5 + 0.5, 2.6);
-  float fold3 = pow(cos((warp + 0.65) * 3.2 - t * 0.28) * 0.5 + 0.5, 1.8);
-  float fold4 = pow(sin((warp * 1.8 + perp * 2.0) * 5.4 + t * 0.45) * 0.5 + 0.5, 2.2);
+  // Fluid fabric folds (multi-layer organic silk curtains; guard pow base > 0 for GLSL ES 1.0 / Metal)
+  float fold1 = pow(max(cos(warp * 4.6 - t * 0.42) * 0.5 + 0.5, 0.0001), 2.2);
+  float fold2 = pow(max(sin((warp - 0.35) * 7.2 + t * 0.52) * 0.5 + 0.5, 0.0001), 2.6);
+  float fold3 = pow(max(cos((warp + 0.65) * 3.2 - t * 0.28) * 0.5 + 0.5, 0.0001), 1.8);
+  float fold4 = pow(max(sin((warp * 1.8 + perp * 2.0) * 5.4 + t * 0.45) * 0.5 + 0.5, 0.0001), 2.2);
 
   // Micro-striations along the silk folds (thread-like light lines)
-  float micro = pow(sin(warp * 26.0 + perp * 7.0 + t * 0.85) * 0.5 + 0.5, 3.8) * 0.14 * (0.8 + u_mid * 0.6);
+  float microBase = sin(warp * 26.0 + perp * 7.0 + t * 0.85) * 0.5 + 0.5;
+  float micro = pow(max(microBase, 0.0001), 3.8) * 0.14 * (0.8 + u_mid * 0.6);
 
   // Combine folds with dimensional weighting
   float foldTotal = fold1 * 0.38 + fold2 * 0.30 + fold3 * 0.28 + fold4 * 0.20 + micro;
 
   // Specular velvety sheen along the crests
-  float sheen = pow(fold1 * 0.65 + fold2 * 0.52, 2.4) * 0.40;
+  float sheen = pow(max(fold1 * 0.65 + fold2 * 0.52, 0.0001), 2.4) * 0.40;
 
   // Expansive spatial gradient coordinate across the entire canvas (0.0 to 1.0)
   float gradT = clamp((uv.x * 0.68 + (1.0 - uv.y) * 0.68) + sin(t * 0.35 + warp * 0.7) * 0.22, 0.0, 1.0);
@@ -117,7 +118,7 @@ void main() {
   col += vec3(grain);
 
   // Expansive, gentle vignette (keeps full screen expansive, softly fading only near extreme borders)
-  float vignette = smoothstep(1.75, 0.55, length(p) * 1.15);
+  float vignette = 1.0 - smoothstep(0.55, 1.75, length(p) * 1.15);
   col *= clamp(vignette * 1.08, 0.30, 1.0);
 
   gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -165,7 +166,7 @@ float sdBlob(vec2 p, vec2 center, float radius, float wobble, float t, float pha
 
 // Seamless emergence scaling: smoothly buds wax out of bottom reservoir and merges into cooling dome
 float blobScale(float y) {
-  return smoothstep(-0.76, -0.40, y) * smoothstep(0.76, 0.40, y);
+  return smoothstep(-0.76, -0.40, y) * (1.0 - smoothstep(0.40, 0.76, y));
 }
 
 void main() {
@@ -275,14 +276,14 @@ void main() {
   float chromShift = sin(t * 0.35 + p.y * 1.5 + p.x * 0.8) * 0.5 + 0.5;
   warmWax = mix(warmWax, mix(u_color2, u_color1, 0.5) * 1.02, chromShift * 0.20);
 
-  // Volumetric inside glow - solid, voluptuous wax drops
-  float inside = smoothstep(0.012, -0.04, d);
-  float core = smoothstep(-0.03, -0.15, d);
+  // Volumetric inside glow - solid, voluptuous wax drops (edge0 < edge1 for GLSL ES 1.0 spec)
+  float inside = 1.0 - smoothstep(-0.04, 0.012, d);
+  float core = 1.0 - smoothstep(-0.15, -0.03, d);
   vec3 waxCol = mix(warmWax * 0.72, warmWax * 1.15, core);
   waxCol += u_color1 * core * (0.22 + u_bass * 0.70);
 
   // Glossy rim highlight (Fresnel meniscus) - gentle, tinted meniscus
-  float rim = smoothstep(0.032, 0.0, abs(d));
+  float rim = 1.0 - smoothstep(0.0, 0.032, abs(d));
   waxCol += mix(warmWax, vec3(1.0), 0.35) * rim * 0.22;
 
   // Ambient fluid glow around blobs
@@ -304,7 +305,7 @@ void main() {
   col += vec3(grain);
 
   // Soft perimeter vignette
-  float vignette = smoothstep(1.35, 0.35, length(uv - 0.5) * 1.38);
+  float vignette = 1.0 - smoothstep(0.35, 1.35, length(uv - 0.5) * 1.38);
   col *= clamp(vignette * 1.05, 0.22, 1.0);
 
   gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);

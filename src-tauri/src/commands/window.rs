@@ -208,6 +208,8 @@ pub fn toggle_mini_player_impl(app: &AppHandle) {
             } else {
                 "bottom"
             };
+            #[cfg(target_os = "macos")]
+            let _ = mini.set_visible_on_all_workspaces(true);
             let _ = mini.emit("mini-player:opened", edge);
             let _ = mini.show();
             let _ = mini.set_always_on_top(true);

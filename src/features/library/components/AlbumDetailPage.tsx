@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getAlbum, type Album } from '../../../api';
-import { usePlayerStore } from '../../player/playerStore';
+import { shuffleArrayFisherYates, usePlayerStore } from '../../player/playerStore';
 import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { ArtistLinks } from '../../../components/ArtistLinks';
@@ -134,8 +134,7 @@ export function AlbumDetailPage() {
 
   const handleShufflePlay = () => {
     if (tracks.length === 0) return;
-    const shuffled = [...tracks].sort(() => Math.random() - 0.5);
-    setQueue(shuffled, 0);
+    setQueue(shuffleArrayFisherYates(tracks), 0);
   };
 
   if (loading) {

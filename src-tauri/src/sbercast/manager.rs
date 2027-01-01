@@ -35,10 +35,26 @@ pub struct SberCastManager {
 
 impl SberCastManager {
     pub fn new(app_handle: AppHandle) -> Self {
+        #[cfg(target_os = "windows")]
         let base_dir = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir())
             .join("Zvuk Desktop");
+        #[cfg(target_os = "macos")]
+        let base_dir = std::env::var_os("HOME")
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("com.corvych.zvuk-desktop")
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("Zvuk Desktop"));
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let base_dir = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("com.corvych.zvuk-desktop");
         let _ = fs::create_dir_all(&base_dir);
         let storage_path = base_dir.join("sbercast_devices.json");
 

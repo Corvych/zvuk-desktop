@@ -2,11 +2,12 @@ import { useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { useAuthStore } from '../authStore';
+import { isMacOS } from '../../../lib/platform';
 
 export function LoginPage() {
   const [showManualToken, setShowManualToken] = useState(false);
   const [token, setToken] = useState('');
-  const { login, startSberIdLogin, isLoading, isSberIdOpening, error, clearError, showLoginModal } = useAuthStore();
+  const { login, checkAuth, startSberIdLogin, isLoading, isSberIdOpening, sessionCheckFailed, error, clearError, showLoginModal } = useAuthStore();
 
   const handleMinimize = async () => {
     try {
@@ -88,55 +89,64 @@ export function LoginPage() {
               cursor: 'default',
             }}
           >
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 600, paddingLeft: '4px' }}>
+            <span
+              style={{
+                fontSize: '12px',
+                color: 'var(--text-muted)',
+                fontWeight: 600,
+                paddingLeft: isMacOS ? '76px' : '4px',
+              }}
+            >
               Звук
             </span>
           </div>
 
-          <div
-            className="titlebar__controls"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '2px',
-              pointerEvents: 'auto',
-              zIndex: 1001,
-            }}
-          >
-            <button
-              type="button"
-              className="titlebar__control-btn"
-              onClick={handleMinimize}
-              title="Свернуть"
-              style={{ pointerEvents: 'auto' }}
+          {!isMacOS && (
+            <div
+              className="titlebar__controls"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '2px',
+                pointerEvents: 'auto',
+                zIndex: 1001,
+              }}
             >
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-                <path d="M2 6H10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className="titlebar__control-btn"
-              onClick={handleToggleMaximize}
-              title="Развернуть"
-              style={{ pointerEvents: 'auto' }}
-            >
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-                <rect x="2" y="2" width="8" height="8" rx="1" stroke="currentColor" strokeWidth="1.2" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className="titlebar__control-btn titlebar__control-btn--close"
-              onClick={handleClose}
-              title="Закрыть"
-              style={{ pointerEvents: 'auto' }}
-            >
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
-                <path d="M2 2L10 10M10 2L2 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-              </svg>
-            </button>
-          </div>
+              <button
+                type="button"
+                className="titlebar__control-btn"
+                onClick={handleMinimize}
+                title="Свернуть"
+                style={{ pointerEvents: 'auto' }}
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                  <path d="M2 6H10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="titlebar__control-btn"
+                onClick={handleToggleMaximize}
+                title="Развернуть"
+                style={{ pointerEvents: 'auto' }}
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                  <rect x="2" y="2" width="8" height="8" rx="1" stroke="currentColor" strokeWidth="1.2" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className="titlebar__control-btn titlebar__control-btn--close"
+                onClick={handleClose}
+                title="Закрыть"
+                style={{ pointerEvents: 'auto' }}
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                  <path d="M2 2L10 10M10 2L2 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -200,7 +210,18 @@ export function LoginPage() {
 
         {error && (
           <div className="login-page__error" style={{ textAlign: 'center', marginTop: '8px', marginBottom: '8px' }}>
-            {error}
+            <div>{error}</div>
+            {sessionCheckFailed && (
+              <button
+                type="button"
+                className="btn btn--secondary w-full"
+                style={{ marginTop: '10px', height: '38px', fontSize: '13px' }}
+                disabled={isLoading}
+                onClick={checkAuth}
+              >
+                {isLoading ? 'Проверяем сохранённую сессию...' : 'Повторить вход с сохранённой сессией'}
+              </button>
+            )}
           </div>
         )}
 

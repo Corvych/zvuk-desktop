@@ -216,15 +216,19 @@ export function useMediaSession() {
       return;
     }
     if (!('mediaSession' in navigator)) return;
-    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-  }, [useNativeSmtc, isPlaying]);
+    navigator.mediaSession.playbackState = currentTrack
+      ? isPlaying
+        ? 'playing'
+        : 'paused'
+      : 'none';
+  }, [useNativeSmtc, currentTrack, isPlaying]);
 
   // ── Position state (seek bar in SMTC) ────────────────────────────────────
   useEffect(() => {
     if (!useNativeSmtc && !('mediaSession' in navigator)) return;
 
     let lastSentAt = 0;
-    const updatePosition = (pos: number, dur: number) => {
+    const updatePosition = (pos: number, dur: number, playing: boolean) => {
       if (!dur || dur <= 0) return;
       const clamped = Math.min(pos, dur);
       if (useNativeSmtc) {
@@ -234,7 +238,7 @@ export function useMediaSession() {
       try {
         navigator.mediaSession.setPositionState({
           duration: dur,
-          playbackRate: 1,
+          playbackRate: playing ? 1 : 0,
           position: clamped,
         });
       } catch {
@@ -243,14 +247,26 @@ export function useMediaSession() {
     };
 
     const initial = usePlayerStore.getState();
-    updatePosition(initial.progress, initial.duration);
+    updatePosition(initial.progress, initial.duration, initial.isPlaying);
 
     return usePlayerStore.subscribe((state, prev) => {
-      if (state.progress === prev.progress && state.duration === prev.duration) return;
+      if (
+        state.progress === prev.progress &&
+        state.duration === prev.duration &&
+        state.isPlaying === prev.isPlaying
+      ) {
+        return;
+      }
       const now = performance.now();
-      if (now - lastSentAt < 500 && state.duration === prev.duration) return;
+      if (
+        now - lastSentAt < 500 &&
+        state.duration === prev.duration &&
+        state.isPlaying === prev.isPlaying
+      ) {
+        return;
+      }
       lastSentAt = now;
-      updatePosition(state.progress, state.duration);
+      updatePosition(state.progress, state.duration, state.isPlaying);
     });
   }, [useNativeSmtc]);
 

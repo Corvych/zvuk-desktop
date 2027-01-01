@@ -1,7 +1,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef _WIN32
 #define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
 
 EXPORT int dsee_heq_delays(int rate, int *delay)
 {

@@ -1,5 +1,6 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from '../../api';
+import { isMacOS } from '../../lib/platform';
 import type { GitHubRelease, UpdateInfo, CheckUpdateResult } from './types';
 
 export const GITHUB_REPO = 'Corvych/zvuk-desktop';
@@ -116,12 +117,17 @@ export async function fetchGitHubReleases(): Promise<GitHubRelease[]> {
 export function extractUpdateInfo(release: GitHubRelease): UpdateInfo {
   const version = release.tag_name.replace(/^[vV]/, '');
 
-  // Look for preferred Windows installer (.exe setup, then .msi, then any asset)
-  const exeAsset = release.assets.find((a) => a.name.toLowerCase().endsWith('.exe'));
-  const msiAsset = release.assets.find((a) => a.name.toLowerCase().endsWith('.msi'));
-  const otherAsset = release.assets[0];
-
-  const chosenAsset = exeAsset || msiAsset || otherAsset;
+  let chosenAsset = release.assets[0];
+  if (isMacOS) {
+    const dmgAssets = release.assets.filter((a) => a.name.toLowerCase().endsWith('.dmg'));
+    const armDmg = dmgAssets.find((a) => /aarch64|arm64|universal/i.test(a.name));
+    chosenAsset = armDmg || dmgAssets[0] || chosenAsset;
+  } else {
+    // Look for preferred Windows installer (.exe setup, then .msi, then any asset)
+    const exeAsset = release.assets.find((a) => a.name.toLowerCase().endsWith('.exe'));
+    const msiAsset = release.assets.find((a) => a.name.toLowerCase().endsWith('.msi'));
+    chosenAsset = exeAsset || msiAsset || chosenAsset;
+  }
 
   return {
     version,

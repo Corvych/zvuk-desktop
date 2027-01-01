@@ -67,9 +67,39 @@ pub async fn get_artist_popular_tracks(
 pub async fn get_stream_url(
     id: i64,
     quality: String,
+    force_refresh: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<StreamInfo, AppError> {
-    state.api_client.get_stream_url(id, &quality).await
+    state
+        .api_client
+        .get_stream_url_with_refresh(id, &quality, force_refresh.unwrap_or(false))
+        .await
+}
+
+/// Prefetch and warm stream URL cache in background before track end.
+#[tauri::command]
+pub async fn prefetch_stream_url(
+    id: i64,
+    quality: String,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let _ = state.api_client.prefetch_stream_url(id, &quality).await?;
+    Ok(())
+}
+
+/// Enable or release macOS user-idle sleep prevention while audio plays.
+#[tauri::command]
+pub fn set_playback_power_assertion(active: bool) -> bool {
+    crate::power_assertion::set_playback_active(active)
+}
+
+/// Probe exact stream codec/bitrate/sample rate metadata in the background.
+#[tauri::command]
+pub async fn probe_stream_url(
+    url: String,
+    state: State<'_, AppState>,
+) -> Result<crate::models::StreamMetadata, AppError> {
+    Ok(state.api_client.probe_stream_url(&url).await)
 }
 
 /// Get lyrics and synced subtitles for a track.
@@ -117,6 +147,12 @@ pub async fn resolve_redirect(
     state: State<'_, AppState>,
 ) -> Result<String, AppError> {
     state.api_client.resolve_redirect(&url).await
+}
+
+/// Write frontend audio playback diagnostic message to stream_debug.log.
+#[tauri::command]
+pub fn log_playback_debug(message: String) {
+    crate::api_client::ZvukApiClient::stream_debug_log(&format!("[FRONTEND] {}", message));
 }
 
 

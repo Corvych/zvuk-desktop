@@ -41,7 +41,7 @@ pub fn hide_main_to_background(app: &AppHandle) {
 }
 
 #[cfg(windows)]
-mod windows_autostart {
+mod platform_autostart {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
@@ -123,8 +123,73 @@ mod windows_autostart {
     }
 }
 
-#[cfg(not(windows))]
-mod windows_autostart {
+#[cfg(target_os = "macos")]
+mod platform_autostart {
+    use std::path::PathBuf;
+
+    const AGENT_LABEL: &str = "com.corvych.zvuk-desktop";
+
+    fn plist_path() -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| "Не удалось определить домашнюю директорию macOS".to_string())?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{AGENT_LABEL}.plist")))
+    }
+
+    fn xml_escape(raw: &str) -> String {
+        raw.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+        if cfg!(debug_assertions) {
+            return Ok(());
+        }
+
+        let path = plist_path()?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку LaunchAgents: {}", e))?;
+            }
+            let exe_path = std::env::current_exe()
+                .map_err(|e| format!("Не удалось определить путь к приложению: {}", e))?;
+            let exe_escaped = xml_escape(&exe_path.to_string_lossy());
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+        <string>--background</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#
+            );
+            std::fs::write(&path, plist)
+                .map_err(|e| format!("Не удалось записать LaunchAgent автозапуска: {}", e))?;
+        } else if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Не удалось удалить LaunchAgent автозапуска: {}", e))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+mod platform_autostart {
     pub fn set_autostart_enabled(_enabled: bool) -> Result<(), String> {
         Ok(())
     }
@@ -135,8 +200,8 @@ pub fn sync_autostart_on_startup() {
         return;
     }
     if crate::commands::settings::get_background_service_enabled() {
-        if let Err(e) = windows_autostart::set_autostart_enabled(true) {
-            log::warn!("Failed to refresh autostart registry entry: {}", e);
+        if let Err(e) = platform_autostart::set_autostart_enabled(true) {
+            log::warn!("Failed to refresh autostart entry: {}", e);
         }
     }
 }
@@ -231,7 +296,7 @@ pub fn set_background_service_enabled(
         return Err("Фоновый сервис и автозапуск отключены на dev-профиле".to_string());
     }
 
-    windows_autostart::set_autostart_enabled(enabled)?;
+    platform_autostart::set_autostart_enabled(enabled)?;
     crate::commands::settings::set_background_service_enabled_in_file(enabled)?;
 
     if enabled {

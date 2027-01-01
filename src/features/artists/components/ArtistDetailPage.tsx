@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   getArtist,
-  getAlbum,
   getArtistRadio,
   getArtistReleases,
   getArtistPopularTracks,
@@ -13,7 +12,13 @@ import {
   type Track,
 } from '../../../api';
 
-import { usePlayerStore } from '../../player/playerStore';
+import {
+  beginPlayIntent,
+  isPlayIntentCurrent,
+  playAlbumById,
+  shuffleArrayFisherYates,
+  usePlayerStore,
+} from '../../player/playerStore';
 import { useShallow } from 'zustand/react/shallow';
 import { useFavouritesStore } from '../../favourites/favouritesStore';
 import { formatTime } from '../../../lib/formatters';
@@ -602,9 +607,11 @@ export function ArtistDetailPage() {
       return;
     }
 
+    const intent = beginPlayIntent();
     try {
       setRadioLoading(true);
       const res = await getArtistRadio(artist.id, 0, 25);
+      if (!isPlayIntentCurrent(intent)) return;
       if (res?.tracks && res.tracks.length > 0) {
         startArtistWave(
           {
@@ -615,9 +622,13 @@ export function ArtistDetailPage() {
           },
           res.tracks
         );
+      } else {
+        showToast('Не удалось загрузить радио артиста', 'error');
       }
     } catch (err) {
+      if (!isPlayIntentCurrent(intent)) return;
       console.error('[ArtistDetailPage] Failed to start artist radio:', err);
+      showToast('Не удалось запустить радио артиста', 'error');
     } finally {
       setRadioLoading(false);
     }
@@ -642,20 +653,14 @@ export function ArtistDetailPage() {
 
   const handleShufflePlay = () => {
     if (popularTracks.length === 0) return;
-    const shuffled = [...popularTracks].sort(() => Math.random() - 0.5);
-    setQueue(shuffled, 0, getArtistQueueContext());
+    setQueue(shuffleArrayFisherYates(popularTracks), 0, getArtistQueueContext());
   };
 
   const handlePlayRelease = async (e: React.MouseEvent, release: ArtistRelease) => {
     e.stopPropagation();
-    try {
-      const full = await getAlbum(release.id);
-      if (full?.tracks && full.tracks.length > 0) {
-        setQueue(full.tracks, 0);
-      }
-    } catch (err) {
-      console.error('[ArtistDetailPage] Failed to play release:', err);
-    }
+    await playAlbumById(release.id, {
+      errorMessage: 'Не удалось загрузить релиз',
+    });
   };
 
   const filteredReleases = useMemo(() => {

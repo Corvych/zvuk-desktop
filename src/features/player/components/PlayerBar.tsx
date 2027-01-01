@@ -463,7 +463,7 @@ export function PlayerBar() {
                         onClick={() => {
                           if (quality !== item.id) {
                             setQuality(item.id);
-                            showToast(`Качество ${item.badge} применится со следующего трека`, 'info');
+                            showToast(`Качество звука: ${item.badge}`, 'info');
                           }
                           setShowQualityMenu(false);
                         }}

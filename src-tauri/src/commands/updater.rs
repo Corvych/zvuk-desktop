@@ -40,6 +40,14 @@ pub async fn download_and_install_update(
     url: String,
     filename: Option<String>,
 ) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let target_name = filename.as_deref().unwrap_or(&url).to_ascii_lowercase();
+        if target_name.ends_with(".exe") || target_name.ends_with(".msi") {
+            return Err("Автоустановка .exe/.msi поддерживается только на Windows.".into());
+        }
+    }
+
     let client = reqwest::Client::builder()
         .user_agent("zvuk-desktop")
         .build()
@@ -267,9 +275,27 @@ pub async fn download_and_install_update(
         app.exit(0);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if temp_file_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|s| s.eq_ignore_ascii_case("dmg"))
+            .unwrap_or(false)
+        {
+            std::process::Command::new("open")
+                .arg(&temp_file_path)
+                .spawn()
+                .map_err(|e| format!("Failed to open DMG: {}", e))?;
+        } else {
+            return Err("Автоматическая установка обновлений на macOS не поддерживается для этого файла.".into());
+        }
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         log::warn!("Automated install is only supported on Windows for this binary.");
+        return Err("Автоматическая установка обновлений поддерживается только на Windows.".into());
     }
 
     Ok(())

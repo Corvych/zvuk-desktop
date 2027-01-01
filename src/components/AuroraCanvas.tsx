@@ -16,7 +16,11 @@ void main() {
 `;
 
 const FRAG_SHADER_SOURCE = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 
 uniform vec2 u_resolution;
 uniform float u_time;
@@ -26,8 +30,15 @@ uniform float u_bass;
 uniform float u_mid;
 uniform float u_energy;
 
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+// Interleaved gradient noise (overflow-safe in both highp and fp16 mediump)
+float ign(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// C2-smooth quintic step with guaranteed edge0 < edge1
+float smootherstep01(float x) {
+  float t = clamp(x, 0.0, 1.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
 void main() {
@@ -46,50 +57,62 @@ void main() {
 
   float warp = diag + w1 + w2 + w3;
 
-  // Sharp, elegant silk curtain folds / light ribbons
-  float f1 = pow(cos(warp * 8.5 - t * 0.3) * 0.5 + 0.5, 2.4);
-  float f2 = pow(sin((warp - 0.35) * 14.0 + t * 0.4) * 0.5 + 0.5, 3.2);
-  float f3 = pow(cos((warp + 0.65) * 5.2 - t * 0.2) * 0.5 + 0.5, 1.8);
-  float f4 = pow(sin((warp * 2.0 + y * 2.2) * 9.0 + t * 0.5) * 0.5 + 0.5, 2.5);
+  // Sharp, elegant silk curtain folds / light ribbons (guard pow base > 0 for GLSL ES 1.0 / Metal)
+  float f1 = pow(max(cos(warp * 8.5 - t * 0.3) * 0.5 + 0.5, 0.0001), 2.4);
+  float f2 = pow(max(sin((warp - 0.35) * 14.0 + t * 0.4) * 0.5 + 0.5, 0.0001), 3.2);
+  float f3 = pow(max(cos((warp + 0.65) * 5.2 - t * 0.2) * 0.5 + 0.5, 0.0001), 1.8);
+  float f4 = pow(max(sin((warp * 2.0 + y * 2.2) * 9.0 + t * 0.5) * 0.5 + 0.5, 0.0001), 2.5);
 
   // Micro-striations along the silk folds (subtle thread-like light lines)
-  float micro = sin(warp * 48.0 + y * 14.0 + t * 0.8) * 0.5 + 0.5;
-  micro = pow(micro, 4.5) * 0.14;
+  float microBase = sin(warp * 48.0 + y * 14.0 + t * 0.8) * 0.5 + 0.5;
+  float micro = pow(max(microBase, 0.0001), 4.5) * 0.14;
 
   // Combine folds with dimensional weighting
   float folds = f1 * 0.44 + f2 * 0.32 + f3 * 0.34 + f4 * 0.18 + micro;
 
   // Specular sheen along the crests (soft, velvety highlight)
-  float sheen = pow(f1 * 0.7 + f2 * 0.5, 2.2) * 0.32;
+  float sheen = pow(max(f1 * 0.7 + f2 * 0.5, 0.0001), 2.2) * 0.32;
 
-  // Depth valley contrast
-  float depth = smoothstep(0.06, 0.58, folds);
+  // Gently dissolve fold contrast before the bottom fade so wave troughs don't carve
+  // dark diagonal stripes into the transition toward #0A0A0F
+  float dissolveZone = smootherstep01((y - 0.28) / 0.60);
+  float foldPresence = 1.0 - dissolveZone * 0.82;
 
-  // Smooth vertical decay from top to bottom
-  float falloff = smoothstep(0.96, 0.08, y);
-  falloff = pow(falloff, 1.35);
+  float depthFloor = mix(0.32, 0.78, dissolveZone);
+  float depth = mix(depthFloor, 1.0, smoothstep(0.04, 0.62, folds));
 
-  // Ambient volumetric background glow
-  float ambient = exp(-y * 2.4) * 0.36;
+  // Single C2-continuous vertical falloff down to 0 well above canvas bottom (no Mach band)
+  float falloff = 1.0 - smootherstep01((y - 0.08) / 0.89);
+
+  // Continuous ambient volumetric base + gradually softened wave relief
+  float ambient = exp(-y * 1.75) * 0.34;
+  float waveBody = (folds * 0.78 + sheen * 0.58) * depth * foldPresence;
 
   // Audio-reactive intensity
-  float intensity = (folds * 0.82 + ambient + sheen * 0.6) * falloff * depth;
-  intensity *= (0.78 + u_bass * 0.42 + u_energy * 0.32);
+  float intensity = (ambient + waveBody) * falloff;
+  intensity *= (0.80 + u_bass * 0.40 + u_energy * 0.30);
 
-  // Rich color grading: dark shadow emerald -> vibrant mid -> rich velvety crests
-  vec3 shadowCol = u_color1 * 0.20;
-  vec3 midCol = u_color1 * 0.90;
-  vec3 crestCol = mix(u_color1 * 1.05, u_color2 * 0.95, 0.38);
+  // Rich color grading: deep velvety shadow -> vibrant mid -> silky crests;
+  // blend shadow floor upward in the tail so fading pixels don't darken faster than alpha
+  vec3 shadowCol = u_color1 * mix(0.30, 0.56, dissolveZone);
+  vec3 midCol = u_color1 * 0.92;
+  vec3 crestCol = mix(u_color1 * 1.06, u_color2 * 0.96, 0.38);
 
-  vec3 col = mix(shadowCol, midCol, clamp(folds * 1.1, 0.0, 1.0));
-  col = mix(col, crestCol, clamp(sheen * 1.1, 0.0, 0.8));
+  float foldMix = clamp((folds * 1.05 * foldPresence) + ambient * 0.55 + dissolveZone * 0.18, 0.0, 1.0);
+  vec3 col = mix(shadowCol, midCol, foldMix);
+  col = mix(col, crestCol, clamp(sheen * 1.08 * foldPresence, 0.0, 0.8));
 
-  // Subtle organic grain
-  float grain = (hash(gl_FragCoord.xy + fract(u_time * 0.1)) - 0.5) * 0.024;
-  col += vec3(grain);
+  // Screen-space triangular dither across both RGB and alpha to eliminate 8-bit dark banding
+  float dither = ign(gl_FragCoord.xy) + ign(gl_FragCoord.xy + vec2(17.0, 31.0)) - 1.0;
+  float rgbGrain = (ign(gl_FragCoord.xy + vec2(37.0, 11.0)) - 0.5) * 0.020;
 
-  float alpha = clamp(intensity * 1.25, 0.0, 0.92);
-  gl_FragColor = vec4(col, alpha);
+  float baseAlpha = clamp(intensity * 1.22, 0.0, 0.92);
+  float ditherMask = smoothstep(0.0, 0.012, baseAlpha);
+  float alpha = clamp(baseAlpha + dither * (1.25 / 255.0) * ditherMask, 0.0, 0.92);
+
+  vec3 premulRgb = clamp(col + vec3(rgbGrain), 0.0, 1.0) * alpha;
+  premulRgb = clamp(premulRgb + vec3(dither * (0.85 / 255.0) * smoothstep(0.0, 0.012, alpha)), 0.0, alpha);
+  gl_FragColor = vec4(premulRgb, alpha);
 }
 `;
 
@@ -136,7 +159,7 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
         antialias: false,
         depth: false,
         stencil: false,
-        premultipliedAlpha: false,
+        premultipliedAlpha: true,
         // Kept true so SilaZvukaHero can sample the WebGL canvas via drawImage without black/empty frames
         preserveDrawingBuffer: true,
       });
@@ -202,8 +225,8 @@ export function AuroraCanvas({ className }: AuroraCanvasProps) {
     const resize = () => {
       if (!canvas || !gl) return;
       // Soft aurora curtains upscale cleanly via GPU bilinear filtering;
-      // 0.45x scale cuts fragment shader pixel count by ~5x.
-      const scale = 0.45;
+      // 0.5x scale keeps transitions smooth while trimming fragment shader cost ~4x.
+      const scale = 0.5;
       const width = Math.max(1, Math.floor(canvas.clientWidth * scale));
       const height = Math.max(1, Math.floor(canvas.clientHeight * scale));
       if (canvas.width !== width || canvas.height !== height) {
@@ -368,10 +391,14 @@ function fallbackRender2D(canvas: HTMLCanvasElement, getIsPlaying: () => boolean
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
+    const moodRgb =
+      (typeof document !== 'undefined'
+        ? getComputedStyle(document.documentElement).getPropertyValue('--wave-mood-rgb').trim()
+        : '') || '112, 220, 85';
     const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, 'rgba(112, 220, 85, 0.45)');
-    grad.addColorStop(0.5, 'rgba(112, 220, 85, 0.18)');
-    grad.addColorStop(1, 'rgba(112, 220, 85, 0)');
+    grad.addColorStop(0, `rgba(${moodRgb}, 0.45)`);
+    grad.addColorStop(0.5, `rgba(${moodRgb}, 0.18)`);
+    grad.addColorStop(1, `rgba(${moodRgb}, 0)`);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
